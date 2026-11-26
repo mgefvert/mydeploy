@@ -47,34 +47,44 @@ internal static class SchemaSql
         if (triggerOrder.HasValue)
             sql.Append("-- Trigger action order = ").Append(triggerOrder.Value.ToString(CultureInfo.InvariantCulture)).Append('\n');
 
-        sql.Append("SET @mydeploy_character_set_client = @@SESSION.character_set_client, ")
-            .Append("@mydeploy_collation_connection = @@SESSION.collation_connection;\n");
-        // The project files are UTF-8 even when the source session used a different client encoding.
-        sql.Append("SET SESSION character_set_client = 'utf8mb4', SESSION collation_connection = ")
-            .Append(QuoteSetting(collation)).Append(";\n");
+        return sql.Append(FormatDeploymentObject(ddl, collation, sqlMode, useDelimiter: sqlMode != null)).ToString();
+    }
 
-        if (sqlMode == null)
+    public static string FormatDeploymentObject(string ddl, string? collation, string? sqlMode, bool useDelimiter)
+    {
+        var sql = new StringBuilder();
+        if (collation != null)
         {
-            sql.Append(ddl.TrimEnd()).Append(";\n");
+            sql.Append("SET @mydeploy_character_set_client = @@SESSION.character_set_client, ")
+                .Append("@mydeploy_collation_connection = @@SESSION.collation_connection;\n");
+            // Project files contain UTF-8 regardless of the original client encoding.
+            sql.Append("SET SESSION character_set_client = 'utf8mb4', SESSION collation_connection = ")
+                .Append(QuoteSetting(collation)).Append(";\n");
         }
-        else
-        {
+        if (sqlMode != null)
             sql.Append("SET @mydeploy_sql_mode = @@SESSION.sql_mode;\n")
                 .Append("SET SESSION sql_mode = ").Append(QuoteSetting(sqlMode)).Append(";\n");
 
+        ddl = ddl.TrimEnd();
+        if (useDelimiter)
+        {
             var delimiter = "$$";
             while (ddl.Contains(delimiter, StringComparison.Ordinal))
                 delimiter += "$";
 
             sql.Append("DELIMITER ").Append(delimiter).Append('\n')
-                .Append(ddl.TrimEnd()).Append('\n').Append(delimiter).Append('\n')
-                .Append("DELIMITER ;\n")
-                .Append("SET SESSION sql_mode = @mydeploy_sql_mode;\n");
+                .Append(ddl).Append('\n').Append(delimiter).Append('\n')
+                .Append("DELIMITER ;\n");
         }
+        else
+            sql.Append(ddl).Append(";\n");
+        if (sqlMode != null)
+            sql.Append("SET SESSION sql_mode = @mydeploy_sql_mode;\n");
+        if (collation != null)
+            sql.Append("SET SESSION character_set_client = @mydeploy_character_set_client, ")
+                .Append("SESSION collation_connection = @mydeploy_collation_connection;\n");
 
-        return sql.Append("SET SESSION character_set_client = @mydeploy_character_set_client, ")
-            .Append("SESSION collation_connection = @mydeploy_collation_connection;\n")
-            .ToString();
+        return sql.ToString();
     }
 
     private static string QuoteSetting(string value) => $"'{value.Replace("'", "''")}'";
