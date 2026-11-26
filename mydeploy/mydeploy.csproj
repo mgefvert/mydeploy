@@ -8,7 +8,12 @@
     </PropertyGroup>
 
     <ItemGroup>
+      <PackageReference Include="MySql.Data" Version="26.10.0" />
       <ProjectReference Include="..\DotNetCommons\src\DotNetCommons\DotNetCommons.csproj" />
+    </ItemGroup>
+
+    <ItemGroup>
+      <InternalsVisibleTo Include="mydeploy.Tests" />
     </ItemGroup>
 
 </Project>

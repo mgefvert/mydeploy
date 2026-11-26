@@ -4,4 +4,5 @@
     <Project Path="DotNetCommons/src/DotNetCommons/DotNetCommons.csproj" />
   </Folder>
   <Project Path="mydeploy/mydeploy.csproj" />
+  <Project Path="mydeploy.Tests/mydeploy.Tests.csproj" />
 </Solution>

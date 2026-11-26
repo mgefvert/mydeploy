@@ -20,6 +20,6 @@ public class ConnectionArgs
     [CommandLineOption('s', "server", "MySQL remote server name.")]
     public string? Server { get; set; }
     
-    [CommandLineOption('p', "password", "MYSQL password.")]
+    [CommandLineOption("password", "MySQL password.")]
     public string? Password { get; set; }
 }
