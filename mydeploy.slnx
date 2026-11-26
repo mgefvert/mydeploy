@@ -1,3 +1,7 @@
 <Solution>
+  <Folder Name="/DotNetCommons/">
+    <Project Path="DotNetCommons/src/DotNetCommons.Base/DotNetCommons.Base.csproj" />
+    <Project Path="DotNetCommons/src/DotNetCommons/DotNetCommons.csproj" />
+  </Folder>
   <Project Path="mydeploy/mydeploy.csproj" />
 </Solution>

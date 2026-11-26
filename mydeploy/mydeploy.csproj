@@ -7,4 +7,8 @@
         <Nullable>enable</Nullable>
     </PropertyGroup>
 
+    <ItemGroup>
+      <ProjectReference Include="..\DotNetCommons\src\DotNetCommons\DotNetCommons.csproj" />
+    </ItemGroup>
+
 </Project>
