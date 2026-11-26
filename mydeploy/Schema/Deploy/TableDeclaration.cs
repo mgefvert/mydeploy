@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using static mydeploy.Schema.Deploy.DesiredSchema;
 
 namespace mydeploy.Schema.Deploy;
@@ -5,10 +6,19 @@ namespace mydeploy.Schema.Deploy;
 internal enum TablePartKind { Column, PrimaryKey, Index, ForeignKey, Check }
 
 internal sealed record TablePart(TablePartKind Kind, string Name, string Sql, string Signature, SqlStatement Statement,
-    string? ReferenceTable = null, string[]? Columns = null, string[]? ReferenceColumns = null, bool Unique = false);
+    string? ReferenceTable = null, string[]? Columns = null, string[]? ReferenceColumns = null, bool Unique = false)
+{
+    public bool SimpleKey { get; init; }
+}
 
 internal sealed class TableDeclaration
 {
+    private static readonly Regex NumericLiteral = new(@"^[+-]?[0-9]+(?:\.[0-9]+)?$");
+    private static readonly string[] NumericDefaultTypes =
+    [
+        "TINYINT", "SMALLINT", "MEDIUMINT", "INT", "INTEGER", "BIGINT", "DECIMAL", "NUMERIC", "DEC", "FIXED",
+        "FLOAT", "DOUBLE", "REAL", "BOOL", "BOOLEAN"
+    ];
     private static readonly string[] ColumnTypes =
     [
         "BIT", "TINYINT", "SMALLINT", "MEDIUMINT", "INT", "INTEGER", "BIGINT", "DECIMAL", "NUMERIC", "DEC", "FIXED",
@@ -126,9 +136,9 @@ internal sealed class TableDeclaration
         if (Match(tokens, i, "PRIMARY", "KEY"))
         {
             var open = FindOpeningParen(statement, tokens, i + 2);
-            var parts = ReadIndexParts(statement, tokens, open, out _);
+            var parts = ReadIndexParts(statement, tokens, open, out _, out var simple);
             Add(new TablePart(TablePartKind.PrimaryKey, "PRIMARY", statement.Text(tokens[i..]),
-                IndexSignature("primary", tokens, i + 2, open), statement, Columns: parts, Unique: true));
+                IndexSignature("primary", tokens, i + 2, open), statement, Columns: parts, Unique: true) { SimpleKey = simple });
             return;
         }
         if (Match(tokens, i, "UNIQUE") || Match(tokens, i, "FULLTEXT") || Match(tokens, i, "SPATIAL") ||
@@ -248,6 +258,7 @@ internal sealed class TableDeclaration
     private static string ColumnSignature(SqlToken[] tokens)
     {
         var result = new List<SqlToken>(tokens.Length);
+        var numeric = NumericDefaultTypes.Any(tokens[0].Is);
         var nullable = true;
         var depth = 0;
         for (var i = 0; i < tokens.Length; i++)
@@ -274,6 +285,14 @@ internal sealed class TableDeclaration
                 }
                 if (Match(tokens, i, "NULL"))
                     continue;
+                if (numeric && Match(tokens, i, "DEFAULT") && i + 1 < tokens.Length &&
+                    tokens[i + 1].Kind == SqlTokenKind.String && NumericLiteral.IsMatch(tokens[i + 1].Text[1..^1]))
+                {
+                    // SHOW CREATE commonly quotes numeric defaults even when the source used a numeric literal.
+                    result.Add(tokens[i]);
+                    result.AddRange(new SqlScript(tokens[++i].Text[1..^1], "").Read().Single().Tokens);
+                    continue;
+                }
             }
             if (tokens[i].Is("("))
                 depth++;
@@ -308,12 +327,12 @@ internal sealed class TableDeclaration
             i++;
         var name = Match(tokens, i, "(") || Match(tokens, i, "USING") ? constraint : ReadIdentifier(statement, tokens, ref i);
         var open = FindOpeningParen(statement, tokens, i);
-        var columns = ReadIndexParts(statement, tokens, open, out var close);
+        var columns = ReadIndexParts(statement, tokens, open, out _, out var simple);
         name ??= columns.FirstOrDefault() ?? throw statement.Error("An expression index requires an explicit name.");
         var prefix = category == "index" ? "KEY" : category.ToUpperInvariant() + " KEY";
         var definition = $"{prefix} {SqlSyntax.Quote(name)} {statement.Text(tokens[i..])}";
         Add(new TablePart(TablePartKind.Index, name, definition, IndexSignature(category, tokens, i, open), statement,
-            Columns: columns, Unique: category == "unique"));
+            Columns: columns, Unique: category == "unique") { SimpleKey = simple });
     }
 
     private static int FindOpeningParen(SqlStatement statement, SqlToken[] tokens, int start)
@@ -324,11 +343,13 @@ internal sealed class TableDeclaration
         return open;
     }
 
-    private static string[] ReadIndexParts(SqlStatement statement, SqlToken[] tokens, int open, out int close)
+    private static string[] ReadIndexParts(SqlStatement statement, SqlToken[] tokens, int open, out int close, out bool simple)
     {
         close = SqlSyntax.ClosingParen(statement, tokens, open);
-        return SqlSyntax.Split(statement, tokens[(open + 1)..close], ",")
-            .Select(part => part[0].Is("(") ? "" : part[0].Identifier).ToArray();
+        var parts = SqlSyntax.Split(statement, tokens[(open + 1)..close], ",").ToArray();
+        simple = parts.All(part => part[0].Kind is SqlTokenKind.Word or SqlTokenKind.Identifier &&
+            (part.Length == 1 || part.Length == 2 && (part[1].Is("ASC") || part[1].Is("DESC"))));
+        return parts.Select(part => part[0].Is("(") ? "" : part[0].Identifier).ToArray();
     }
 
     private static string IndexSignature(string category, SqlToken[] tokens, int start, int open)

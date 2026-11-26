@@ -3,15 +3,26 @@ using static mydeploy.Schema.Deploy.DesiredSchema;
 
 namespace mydeploy.Schema.Deploy;
 
-internal sealed record DeploymentStep(string Sql, string? Risk = null);
+internal sealed record DeploymentStep(string Sql, string? Risk = null)
+{
+    public SqlSettings Settings { get; init; } = new();
+    public bool UseDelimiter { get; init; }
+    public bool IsTableDdl { get; init; }
+    public string? EmptyTableGuard { get; init; }
+
+    public string Render() => SchemaSql.FormatDeploymentObject(Sql, Settings.Collation, Settings.Mode, UseDelimiter).TrimEnd();
+}
+
+internal sealed record DeploymentCheck(string Sql, string Failure);
 
 internal sealed class DeploymentPlan
 {
     private static readonly Regex Varchar = new(@"^(nullable|required) (varchar|varbinary) \( ([0-9]+) \)(.*)$");
     private readonly List<DeploymentStep> _steps = [];
+    private readonly List<DeploymentCheck> _checks = [];
 
     public IReadOnlyList<DeploymentStep> Steps => _steps;
-    public bool Destructive => _steps.Any(step => step.Risk != null);
+    public IReadOnlyList<DeploymentCheck> Checks => _checks;
 
     public static DeploymentPlan Build(DesiredSchema desired, DesiredSchema live)
     {
@@ -24,7 +35,10 @@ internal sealed class DeploymentPlan
         {
             var current = live.Find(SchemaObjectType.Table, table.Name);
             if (current != null && CompareTable(table, current) is { } change)
+            {
                 existingChanges.Add(desired.Key(table.Type, table.Name), change);
+                plan.CheckTableData(table, current);
+            }
         }
 
         bool TableChanges(string name) =>
@@ -90,8 +104,13 @@ internal sealed class DeploymentPlan
                 if (TableChanges(table.Name) || TableChanges(key.ReferenceTable!) || wanted?.Signature != key.Signature)
                 {
                     droppedKeys.Add((desired.Key(table.Type, table.Name), key.Name.ToUpperInvariant()));
-                    plan.Add($"ALTER TABLE {SqlSyntax.Quote(table.Name)} DROP FOREIGN KEY {SqlSyntax.Quote(key.Name)}",
-                        wanted == null ? "Removes a live foreign key constraint." : null);
+                    plan._steps.Add(new DeploymentStep(
+                        $"ALTER TABLE {SqlSyntax.Quote(table.Name)} DROP FOREIGN KEY {SqlSyntax.Quote(key.Name)}",
+                        wanted == null ? "Removes a live foreign key constraint." : null)
+                    {
+                        IsTableDdl = true,
+                        EmptyTableGuard = wanted == null ? table.Name : null
+                    });
                 }
             }
         }
@@ -102,7 +121,7 @@ internal sealed class DeploymentPlan
         foreach (var table in desiredTables)
         {
             if (live.Find(table.Type, table.Name) == null)
-                plan._steps.Add(new DeploymentStep(FormatTableSql(table, table.Table!.CreateSql())));
+                plan._steps.Add(new DeploymentStep(table.Table!.CreateSql()) { Settings = table.Statement.Settings, IsTableDdl = true });
             else if (existingChanges.TryGetValue(desired.Key(table.Type, table.Name), out var change))
                 plan._steps.Add(change);
         }
@@ -114,7 +133,10 @@ internal sealed class DeploymentPlan
             {
                 if (droppedKeys.Contains((desired.Key(table.Type, table.Name), key.Name.ToUpperInvariant())) ||
                     live.Find(table.Type, table.Name)?.Table?.Find(key.Kind, key.Name) == null)
-                    plan.Add($"ALTER TABLE {SqlSyntax.Quote(table.Name)} ADD {key.Sql}");
+                {
+                    plan.CheckForeignKeyData(table, key, desired, live);
+                    plan.Add($"ALTER TABLE {SqlSyntax.Quote(table.Name)} ADD {key.Sql}", tableDdl: true);
+                }
             }
         }
 
@@ -222,15 +244,70 @@ internal sealed class DeploymentPlan
         }
         if (planned.Count == 0)
             return null;
-        return new DeploymentStep(FormatTableSql(wanted, $"ALTER TABLE {SqlSyntax.Quote(wanted.Name)}\n  {string.Join(",\n  ", planned)}"),
-            risks.Count == 0 ? null : string.Join(" ", risks));
+        return new DeploymentStep($"ALTER TABLE {SqlSyntax.Quote(wanted.Name)}\n  {string.Join(",\n  ", planned)}",
+            risks.Count == 0 ? null : string.Join(" ", risks))
+        {
+            Settings = wanted.Statement.Settings,
+            IsTableDdl = true,
+            EmptyTableGuard = risks.Count == 0 ? null : current.Name
+        };
     }
 
-    private static string FormatTableSql(SchemaDeclaration table, string sql)
+    private void CheckTableData(SchemaDeclaration wanted, SchemaDeclaration current)
     {
-        var settings = table.Statement.Settings;
-        return SchemaSql.FormatDeploymentObject(sql, settings.Collation, settings.Mode, useDelimiter: false).TrimEnd();
+        var table = SqlSyntax.Quote(current.Name);
+        foreach (var column in Parts(wanted, TablePartKind.Column))
+        {
+            if (column.Signature.StartsWith("required ", StringComparison.Ordinal) &&
+                current.Table!.Find(column.Kind, column.Name)?.Signature.StartsWith("nullable ", StringComparison.Ordinal) == true)
+            {
+                var name = SqlSyntax.Quote(column.Name);
+                _checks.Add(new DeploymentCheck($"SELECT 1 FROM {table} WHERE {name} IS NULL LIMIT 1",
+                    $"Column {table}.{name} contains NULL values."));
+            }
+        }
+
+        foreach (var key in wanted.Table!.Parts.Where(part => part.Unique && part.SimpleKey))
+        {
+            if (key.Signature == current.Table!.Find(key.Kind, key.Name)?.Signature ||
+                !UnchangedValueColumns(key.Columns!, wanted.Table, current.Table))
+                continue;
+            var columns = key.Columns!.Select(SqlSyntax.Quote).ToArray();
+            var nonNull = string.Join(" AND ", columns.Select(column => $"{column} IS NOT NULL"));
+            var keyColumns = string.Join(", ", columns);
+            _checks.Add(new DeploymentCheck(
+                $"SELECT 1 FROM {table} WHERE {nonNull} GROUP BY {keyColumns} HAVING COUNT(*) > 1 LIMIT 1",
+                $"Table {table} contains duplicate values for key {SqlSyntax.Quote(key.Name)}."));
+        }
     }
+
+    private void CheckForeignKeyData(SchemaDeclaration child, TablePart key, DesiredSchema desired, DesiredSchema live)
+    {
+        var parent = desired.Find(SchemaObjectType.Table, key.ReferenceTable!)!;
+        var sourceChild = live.Find(child.Type, child.Name);
+        var sourceParent = live.Find(parent.Type, parent.Name);
+        if (sourceChild == null || sourceParent == null ||
+            !UnchangedValueColumns(key.Columns!, child.Table!, sourceChild.Table!) ||
+            !UnchangedValueColumns(key.ReferenceColumns!, parent.Table!, sourceParent.Table!))
+            return;
+
+        var childTable = SqlSyntax.Quote(sourceChild.Name);
+        var parentTable = SqlSyntax.Quote(sourceParent.Name);
+        var childColumns = key.Columns!.Select(name => $"c.{SqlSyntax.Quote(name)}").ToArray();
+        var parentColumns = key.ReferenceColumns!.Select(name => $"p.{SqlSyntax.Quote(name)}");
+        var nonNull = string.Join(" AND ", childColumns.Select(name => $"{name} IS NOT NULL"));
+        var match = string.Join(" AND ", childColumns.Zip(parentColumns, (local, remote) => $"{local} = {remote}"));
+        _checks.Add(new DeploymentCheck($"SELECT 1 FROM {childTable} AS c WHERE {nonNull} AND " +
+            $"NOT EXISTS (SELECT 1 FROM {parentTable} AS p WHERE {match}) LIMIT 1",
+            $"Table {childTable} contains rows that violate foreign key {SqlSyntax.Quote(key.Name)}."));
+    }
+
+    private static bool UnchangedValueColumns(IEnumerable<string> names, TableDeclaration desired, TableDeclaration live) =>
+        names.All(name => desired.Find(TablePartKind.Column, name) is { } wanted &&
+                          live.Find(TablePartKind.Column, name) is { } current &&
+                          AfterNullability(wanted.Signature) == AfterNullability(current.Signature));
+
+    private static string AfterNullability(string signature) => signature[(signature.IndexOf(' ') + 1)..];
 
     private static bool ProvenWidening(TablePart before, TablePart after)
     {
@@ -269,24 +346,26 @@ internal sealed class DeploymentPlan
         }
     }
 
-    private void Add(string sql, string? risk = null) => _steps.Add(new DeploymentStep(sql + ";", risk));
+    private void Add(string sql, string? risk = null, bool tableDdl = false) =>
+        _steps.Add(new DeploymentStep(sql, risk) { IsTableDdl = tableDdl });
 
     private void Drop(SchemaDeclaration declaration, string? risk = null) =>
-        Add($"DROP {declaration.Type.ToString().ToUpperInvariant()} {SqlSyntax.Quote(declaration.Name)}", risk);
+        _steps.Add(new DeploymentStep($"DROP {declaration.Type.ToString().ToUpperInvariant()} {SqlSyntax.Quote(declaration.Name)}", risk)
+        {
+            IsTableDdl = declaration.Type == SchemaObjectType.Table,
+            EmptyTableGuard = declaration.Type == SchemaObjectType.Table && risk != null ? declaration.Name : null
+        });
 
     private void Create(SchemaDeclaration declaration, bool replaceView = false)
     {
         var sql = declaration.CreateSql;
         if (replaceView)
             sql = "CREATE OR REPLACE " + sql[7..];
-        var settings = declaration.Statement.Settings;
-        if (settings.Collation != null || settings.Mode != null || declaration.Type != SchemaObjectType.View)
+        _steps.Add(new DeploymentStep(sql)
         {
-            _steps.Add(new DeploymentStep(SchemaSql.FormatDeploymentObject(sql,
-                settings.Collation, settings.Mode, useDelimiter: declaration.Type != SchemaObjectType.View).TrimEnd()));
-        }
-        else
-            Add(sql);
+            Settings = declaration.Statement.Settings,
+            UseDelimiter = declaration.Type != SchemaObjectType.View
+        });
     }
 
     private static bool Equivalent(SchemaDeclaration wanted, SchemaDeclaration live)
@@ -302,8 +381,14 @@ internal sealed class DeploymentPlan
     private static string CanonicalMode(string? mode) =>
         string.Join(',', (mode ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries).Order(StringComparer.OrdinalIgnoreCase)).ToUpperInvariant();
 
-    private static bool HasDefiner(SchemaDeclaration declaration) =>
-        declaration.Statement.Tokens[1..(declaration.NameIndex - 1)].Any(token => token.Is("DEFINER"));
+    private static bool HasDefiner(SchemaDeclaration declaration)
+    {
+        var tokens = declaration.Statement.Tokens;
+        for (var i = 1; i < declaration.NameIndex - 2; i++)
+            if (Match(tokens, i, "DEFINER", "="))
+                return true;
+        return false;
+    }
 
     private static string ComparablePrefix(SchemaDeclaration declaration, bool includeDefiner)
     {

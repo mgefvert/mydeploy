@@ -43,8 +43,8 @@ public class SchemaParserTests
         var plan = DeploymentPlan.Build(desired, DesiredSchema.ReadLive([], "app", foldTables: false));
         Assert.AreEqual(2, plan.Steps.Count);
         StringAssert.Contains(plan.Steps[0].Sql, "CHECK (id > 0) NOT ENFORCED");
-        StringAssert.Contains(plan.Steps[1].Sql, "SQL_MODE", StringComparison.OrdinalIgnoreCase);
-        StringAssert.Contains(plan.Steps[1].Sql, "DELIMITER $$$");
+        StringAssert.Contains(plan.Steps[1].Render(), "SQL_MODE", StringComparison.OrdinalIgnoreCase);
+        StringAssert.Contains(plan.Steps[1].Render(), "DELIMITER $$$");
         StringAssert.Contains(plan.Steps[1].Sql, "PROCEDURE `choose`");
     }
 }

@@ -3,7 +3,7 @@
 mydeploy exports MySQL schema objects to source-controlled SQL files. MySQL 8.0 is the recommended baseline.
 MySQL 8.4, 9.7, and later releases are optional targets.
 
-## Preview a deployment
+## Deploy a schema
 
 ```sh
 dotnet run --project mydeploy -- schema deploy --project ./schema --login-path dev --database example --dry-run
@@ -18,9 +18,19 @@ The preview writes migration SQL to standard output and sends its summary and ri
 error. Use `-q` or `--quiet` to suppress SQL. Destructive plans return exit code `2` unless `--violent` is 
 provided. Every preview is read-only, including with `--violent`.
 
-The planner handles common table definitions and compares stored-program text and creation settings. 
-Semantically equivalent complex queries can still appear as replacements. Server-side validation of changes 
-against existing data belongs to the execution phase.
+Omit `--dry-run` to apply the plan. The command prints each migration statement before it runs unless
+`--quiet` is set. If any step requires `--violent`, the entire plan is held until you supply the flag.
+Deploy checks whether potentially destructive table changes would affect existing rows. An empty table can
+be altered or dropped without `--violent`. Deploy uses a MySQL write lock and checks the table again before
+that step, so the account needs `SELECT` and `LOCK TABLES` privileges to use this path. A dry run only reports
+what it sees at the time of the preview. Removing a live view, routine, or trigger still requires `--violent`.
+Before applying changes, deploy checks existing data for common constraint violations and rechecks the
+live schema. MySQL validates each statement as it runs.
+
+MySQL commits many DDL statements individually. If a deployment stops midway, the command reports how
+many statements completed. The next run builds its plan from the live schema. A successful run verifies
+that the target matches the project. The planner compares stored-program text and creation settings,
+so semantically equivalent complex queries can still appear as replacements.
 
 ## Local testing
 
