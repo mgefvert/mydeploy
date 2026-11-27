@@ -29,7 +29,7 @@ internal sealed class DeploymentPlan
     public IReadOnlyList<DeploymentStep> Steps => _steps;
     public IReadOnlyList<DeploymentCheck> Checks => _checks;
 
-    public static DeploymentPlan Build(DesiredSchema desired, DesiredSchema live, bool removeMissingObjects = false)
+    public static DeploymentPlan Build(DesiredSchema desired, DesiredSchema live, bool removeMissingObjects = false, bool mariaDb = false)
     {
         var plan = new DeploymentPlan();
         var desiredTables = Ordered(desired, SchemaObjectType.Table);
@@ -40,7 +40,7 @@ internal sealed class DeploymentPlan
         foreach (var table in desiredTables)
         {
             var current = live.Find(SchemaObjectType.Table, table.Name);
-            if (current != null && CompareTable(table, current) is { } change)
+            if (current != null && CompareTable(table, current, mariaDb) is { } change)
             {
                 existingChanges.Add(desired.Key(table.Type, table.Name), change);
                 if (change.RowChecks != null)
@@ -141,7 +141,7 @@ internal sealed class DeploymentPlan
         return plan;
     }
 
-    private static DeploymentStep? CompareTable(SchemaDeclaration wanted, SchemaDeclaration current)
+    private static DeploymentStep? CompareTable(SchemaDeclaration wanted, SchemaDeclaration current, bool mariaDb)
     {
         var planned = new List<string>();
         var risks = new SortedSet<string>(StringComparer.Ordinal);
@@ -150,6 +150,7 @@ internal sealed class DeploymentPlan
         var currentColumns = Parts(current, TablePartKind.Column);
         var desiredTable = wanted.Table!;
         var liveTable = current.Table!;
+        var encodingDefaultsChange = EncodingDefaultsChange(desiredTable, liveTable);
         var modifiesExistingColumns = false;
 
         foreach (var part in current.Table!.Parts.Where(part => part.Kind != TablePartKind.ForeignKey))
@@ -162,7 +163,7 @@ internal sealed class DeploymentPlan
             {
                 TablePartKind.Column => $"DROP COLUMN {name}",
                 TablePartKind.PrimaryKey => "DROP PRIMARY KEY",
-                TablePartKind.Check => $"DROP CHECK {name}",
+                TablePartKind.Check => mariaDb ? $"DROP CONSTRAINT {name}" : $"DROP CHECK {name}",
                 _ => $"DROP INDEX {name}"
             });
             if (part.Kind == TablePartKind.Column)
@@ -173,7 +174,7 @@ internal sealed class DeploymentPlan
             .Select(column => column.Name).ToList();
         for (var i = 0; i < columns.Length; i++)
         {
-            var column = columns[i];
+            var column = encodingDefaultsChange ? columns[i].WithExplicitEncoding() : columns[i];
             var before = liveTable.Find(column.Kind, column.Name);
             var position = i == 0 ? " FIRST" : $" AFTER {SqlSyntax.Quote(columns[i - 1].Name)}";
             var oldPosition = remainingOrder.FindIndex(name => name.Equals(column.Name, StringComparison.OrdinalIgnoreCase));
@@ -277,7 +278,8 @@ internal sealed class DeploymentPlan
     private static bool UnchangedValueColumns(IEnumerable<string> names, TableDeclaration desired, TableDeclaration live) =>
         names.All(name => desired.Find(TablePartKind.Column, name) is { } wanted &&
                           live.Find(TablePartKind.Column, name) is { } current &&
-                          wanted.ValueSignature == current.ValueSignature);
+                          (EncodingDefaultsChange(desired, live) ? wanted.WithExplicitEncoding() : wanted).ValueSignature ==
+                          current.ValueSignature);
 
     private static bool ProvenWidening(TablePart before, TablePart after)
     {
@@ -309,11 +311,13 @@ internal sealed class DeploymentPlan
 
     private static bool KeyDependenciesChange(TableDeclaration wanted, TableDeclaration live, string[] columns)
     {
-        var changesDefaults = TableOptionChanges(wanted, live, "CHARSET") || TableOptionChanges(wanted, live, "COLLATE");
+        var changesDefaults = EncodingDefaultsChange(wanted, live);
         foreach (var name in columns)
         {
             var before = live.Find(TablePartKind.Column, name)!;
             var after = wanted.Find(TablePartKind.Column, name);
+            if (changesDefaults)
+                after = after?.WithExplicitEncoding();
             if (after == null || before.ValueSignature != after.ValueSignature || before.IsNullable != after.IsNullable ||
                 changesDefaults && before.Signature != after.Signature)
                 return true;
@@ -322,6 +326,9 @@ internal sealed class DeploymentPlan
                !live.Parts.Where(index => SupportsColumns(index, columns))
                    .Any(index => wanted.Find(index.Kind, index.Name)?.Signature == index.Signature);
     }
+
+    private static bool EncodingDefaultsChange(TableDeclaration wanted, TableDeclaration live) =>
+        TableOptionChanges(wanted, live, "CHARSET") || TableOptionChanges(wanted, live, "COLLATE");
 
     private static bool TableOptionChanges(TableDeclaration wanted, TableDeclaration live, string option) =>
         wanted.Options.TryGetValue(option, out var value) &&

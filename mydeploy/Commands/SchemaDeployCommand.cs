@@ -51,14 +51,14 @@ public class SchemaDeployCommand : CommandAction<SchemaDeployCommand.CommandArgs
             }
             await using var connection = new MySqlConnection(options.ConnectionString);
             await connection.OpenAsync(ct);
-            var (foldTables, defaultMode, defaultCollation) = await ReadSessionAsync(connection, ct);
+            var (foldTables, defaultMode, defaultCollation, mariaDb) = await ReadSessionAsync(connection, ct);
             var desired = await DesiredSchema.ReadProjectAsync(Args.Project, connection.Database, foldTables, ct);
             if (!Args.DryRun)
                 await AcquireLockAsync(connection, foldTables, ct);
 
             var definitions = await SchemaReader.ReadAsync(connection, ct);
             var live = DesiredSchema.ReadLive(definitions, connection.Database, foldTables);
-            var plan = DeploymentPlan.Build(desired, live, Args.RemoveMissingObjects);
+            var plan = DeploymentPlan.Build(desired, live, Args.RemoveMissingObjects, mariaDb);
             var count = plan.Steps.Count;
             if (count == 0)
             {
@@ -97,7 +97,7 @@ public class SchemaDeployCommand : CommandAction<SchemaDeployCommand.CommandArgs
             if (!await executor.ApplyAsync(plan, ct))
                 return 1;
 
-            return await VerifyAsync(connection, desired, foldTables, count, Args.RemoveMissingObjects, ct);
+            return await VerifyAsync(connection, desired, foldTables, count, Args.RemoveMissingObjects, mariaDb, ct);
         }
         catch (DeploymentTableNotEmptyException ex)
         {
@@ -122,15 +122,16 @@ public class SchemaDeployCommand : CommandAction<SchemaDeployCommand.CommandArgs
         }
     }
 
-    private static async Task<(bool FoldTables, string Mode, string Collation)> ReadSessionAsync(
+    private static async Task<(bool FoldTables, string Mode, string Collation, bool MariaDb)> ReadSessionAsync(
         MySqlConnection connection, CancellationToken ct)
     {
         await using var command = new MySqlCommand(
-            "SELECT @@lower_case_table_names, @@SESSION.sql_mode, @@SESSION.collation_connection", connection);
+            "SELECT @@lower_case_table_names, @@SESSION.sql_mode, @@SESSION.collation_connection, VERSION()", connection);
         await using var reader = await command.ExecuteReaderAsync(ct);
         if (!await reader.ReadAsync(ct))
             throw new InvalidOperationException("Could not read the target session settings.");
-        return (reader.GetInt32(0) != 0, reader.GetString(1), reader.GetString(2));
+        return (reader.GetInt32(0) != 0, reader.GetString(1), reader.GetString(2),
+            reader.GetString(3).Contains("MariaDB", StringComparison.OrdinalIgnoreCase));
     }
 
     private static async Task AcquireLockAsync(MySqlConnection connection, bool foldTables, CancellationToken ct)
@@ -143,13 +144,13 @@ public class SchemaDeployCommand : CommandAction<SchemaDeployCommand.CommandArgs
     }
 
     private static async Task<int> VerifyAsync(MySqlConnection connection, DesiredSchema desired, bool foldTables,
-        int applied, bool removeMissingObjects, CancellationToken ct)
+        int applied, bool removeMissingObjects, bool mariaDb, CancellationToken ct)
     {
         try
         {
             var definitions = await SchemaReader.ReadAsync(connection, ct);
             var remaining = DeploymentPlan.Build(desired, DesiredSchema.ReadLive(definitions, connection.Database, foldTables),
-                removeMissingObjects);
+                removeMissingObjects, mariaDb);
             if (remaining.Steps.Count != 0)
             {
                 Console.Error.WriteLine($"Applied {applied} migration statements, but verification found {remaining.Steps.Count} remaining changes.");

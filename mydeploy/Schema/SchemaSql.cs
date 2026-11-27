@@ -34,7 +34,7 @@ internal static class SchemaSql
             }
         }
 
-        return ddl.TrimEnd() + ";\n";
+        return TableEncoding.NormalizeExport(ddl).TrimEnd() + ";\n";
     }
 
     public static string FormatStoredObject(string ddl, string charset, string collation, string? sqlMode,

@@ -66,6 +66,7 @@ From PowerShell, run the same suite against MySQL 8.0, 8.4, 9.7, and `latest`, a
 ```powershell
 ./scripts/test-database-matrix.ps1
 ./scripts/test-database-matrix.ps1 -Images 'mysql:8.0', 'mariadb:11.8'
+./scripts/test-database-matrix.ps1 -Images 'mysql:8.0' -ServerArguments '--collation-server=utf8mb4_unicode_ci'
 ```
 
 On Windows, you can launch the runner with a process-only execution policy if script execution is restricted.

@@ -135,6 +135,69 @@ public class SchemaGenerateTests
             .ToArray();
 
     [TestMethod]
+    public async Task RoundTripsNonDefaultCollationsAndDetectsRealChanges()
+    {
+        var token = Guid.NewGuid().ToString("N");
+        var source = $"mydeploy_test_{token}_collation";
+        var target = $"mydeploy_test_{token}_replayed";
+        var project = Directory.CreateTempSubdirectory("mydeploy-collation-");
+        var replayed = Directory.CreateTempSubdirectory("mydeploy-collation-replay-");
+        var created = new List<string>();
+        try
+        {
+            foreach (var database in new[] { source, target })
+            {
+                await RunSqlAsync($"CREATE DATABASE {database} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;");
+                created.Add(database);
+            }
+            await RunSqlAsync("""
+                CREATE TABLE labels (
+                    id INT PRIMARY KEY,
+                    inherited_text VARCHAR(20),
+                    binary_text VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+                );
+                INSERT INTO labels VALUES (1, 'a', 'b');
+                """, source);
+            await ExportAsync(source, project.FullName, groupObjects: true);
+
+            var path = Path.Combine("tables", "labels.sql");
+            var sourcePath = Path.Combine(project.FullName, path);
+            var original = await File.ReadAllTextAsync(sourcePath);
+            StringAssert.Contains(original, "utf8mb4_bin");
+            StringAssert.Contains(original, "utf8mb4_unicode_ci");
+            await RunSqlAsync(original, target);
+            await ExportAsync(target, replayed.FullName, groupObjects: true);
+            Assert.AreEqual(original, await File.ReadAllTextAsync(Path.Combine(replayed.FullName, path)));
+
+            await File.WriteAllTextAsync(sourcePath, original.Replace("`inherited_text` varchar(20)",
+                "`inherited_text` varchar(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci", StringComparison.Ordinal));
+            var same = await PlanAsync(source, project.FullName);
+            Assert.AreEqual(0, same.Code, same.Output + same.Error);
+            Assert.AreEqual("", same.Output);
+
+            await File.WriteAllTextAsync(sourcePath, original.Replace("`inherited_text` varchar(20)",
+                "`inherited_text` varchar(20) COLLATE utf8mb4_bin", StringComparison.Ordinal)
+                .Replace("COLLATE=utf8mb4_unicode_ci", "COLLATE=utf8mb4_bin", StringComparison.Ordinal));
+            var change = await PlanAsync(source, project.FullName);
+            Assert.AreEqual(2, change.Code, change.Output + change.Error);
+            StringAssert.Contains(change.Output, "MODIFY COLUMN `inherited_text` varchar(20) COLLATE utf8mb4_bin");
+        }
+        finally
+        {
+            try
+            {
+                foreach (var database in created)
+                    await RunSqlAsync($"DROP DATABASE {database};");
+            }
+            finally
+            {
+                project.Delete(recursive: true);
+                replayed.Delete(recursive: true);
+            }
+        }
+    }
+
+    [TestMethod]
     public async Task PlansMixedLayoutsAndCyclicForeignKeysWithoutApplying()
     {
         var schema = $"mydeploy_test_{Guid.NewGuid():N}_deploy";
@@ -407,7 +470,7 @@ public class SchemaGenerateTests
             Assert.AreEqual(0, preview.Code, preview.Output + preview.Error);
             StringAssert.Contains(preview.Output, "DROP PRIMARY KEY");
             StringAssert.Contains(preview.Output, "DROP FOREIGN KEY");
-            StringAssert.Contains(preview.Output, "DROP CHECK");
+            StringAssert.Contains(preview.Output, Mysql == "mariadb" ? "DROP CONSTRAINT" : "DROP CHECK");
             Assert.IsFalse(preview.Error.Contains("Destructive step", StringComparison.Ordinal));
 
             var applied = await DeployAsync(schema, project.FullName);

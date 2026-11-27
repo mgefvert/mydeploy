@@ -3,6 +3,7 @@ param(
     [string[]] $Images = @('mysql:8.0', 'mysql:8.4', 'mysql:9.7', 'mysql:latest',
                           'mariadb:10.11', 'mariadb:11.4', 'mariadb:11.8'),
     [string] $Configuration = 'Debug',
+    [string[]] $ServerArguments = @(),
     [switch] $NoRestore
 )
 
@@ -44,7 +45,7 @@ $results = foreach ($image in $Images) {
         $client = if ($isMariaDb) { 'mariadb' } else { 'mysql' }
         $pull = if ($image -match ':latest$') { 'always' } else { 'missing' }
         $arguments = @('create', '--pull', $pull, '--name', "mydeploy-test-$tag", '--publish', '127.0.0.1::3306',
-                       '--env', "$($prefix)_ROOT_PASSWORD=$password", '--env', "$($prefix)_ROOT_HOST=%", $image)
+                       '--env', "$($prefix)_ROOT_PASSWORD=$password", '--env', "$($prefix)_ROOT_HOST=%", $image) + $ServerArguments
         $container = & docker @arguments
         if ($LASTEXITCODE -ne 0 -or !$container) { throw "Could not create the container for $image." }
 

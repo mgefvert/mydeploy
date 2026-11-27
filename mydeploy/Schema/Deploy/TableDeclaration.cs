@@ -12,6 +12,11 @@ internal sealed record TablePart(TablePartKind Kind, string Name, string Sql, st
     public bool SimpleKey { get; init; }
     public string ValueSignature { get; init; } = "";
     public bool IsNullable => Signature.StartsWith("nullable ", StringComparison.Ordinal);
+    public string? OriginalSignature { get; init; }
+    public string? OriginalValueSignature { get; init; }
+
+    public TablePart WithExplicitEncoding() => OriginalSignature == null ? this :
+        this with { Signature = OriginalSignature, ValueSignature = OriginalValueSignature! };
 }
 
 internal sealed class TableDeclaration
@@ -26,6 +31,7 @@ internal sealed class TableDeclaration
         "TINYINT", "SMALLINT", "MEDIUMINT", "INT", "INTEGER", "BIGINT", "DECIMAL", "NUMERIC", "DEC", "FIXED",
         "FLOAT", "DOUBLE", "REAL", "BOOL", "BOOLEAN"
     ];
+    private static readonly string[] IntegerTypes = ["TINYINT", "SMALLINT", "MEDIUMINT", "INT", "INTEGER", "BIGINT"];
     private static readonly string[] ColumnTypes =
     [
         "BIT", "TINYINT", "SMALLINT", "MEDIUMINT", "INT", "INTEGER", "BIGINT", "DECIMAL", "NUMERIC", "DEC", "FIXED",
@@ -60,14 +66,15 @@ internal sealed class TableDeclaration
         _foldTables = foldTables;
         var tokens = owner.Statement.Tokens;
         var close = SqlSyntax.ClosingParen(owner.Statement, tokens, owner.BodyIndex);
+        var options = tokens[(close + 1)..];
+        _optionsSql = options.Length == 0 ? "" : " " + owner.Statement.Text(options);
+        ReadOptions(owner.Statement, options);
+
         foreach (var part in SqlSyntax.Split(owner.Statement, tokens[(owner.BodyIndex + 1)..close], ","))
             Add(owner.Statement, part);
         if (!Parts.Any(part => part.Kind == TablePartKind.Column))
             throw owner.Statement.Error("A table declaration must contain a column.");
 
-        var options = tokens[(close + 1)..];
-        _optionsSql = options.Length == 0 ? "" : " " + owner.Statement.Text(options);
-        ReadOptions(owner.Statement, options);
     }
 
     public TablePart? Find(TablePartKind kind, string name) => _parts.GetValueOrDefault((kind, name.ToUpperInvariant()));
@@ -82,7 +89,8 @@ internal sealed class TableDeclaration
             if (column.IsNullable)
                 _parts[(TablePartKind.Column, name.ToUpperInvariant())] = column with
                 {
-                    Signature = "required " + column.Signature[9..]
+                    Signature = "required " + column.Signature[9..],
+                    OriginalSignature = column.OriginalSignature == null ? null : "required " + column.OriginalSignature[9..]
                 };
         }
 
@@ -238,10 +246,15 @@ internal sealed class TableDeclaration
             definition += " NOT NULL";
             parts = new SqlScript(definition, statement.Source, statement.Settings).Read().Single().Tokens;
         }
-        var (signature, valueSignature) = ColumnSignatures(statement, parts);
+        var normalized = TableEncoding.NormalizeColumn(parts, Options);
+        var (signature, valueSignature) = ColumnSignatures(statement, normalized);
+        (string? Signature, string? ValueSignature) original =
+            ReferenceEquals(normalized, parts) ? default : ColumnSignatures(statement, parts);
         Add(new TablePart(TablePartKind.Column, name, $"{SqlSyntax.Quote(name)} {definition}", signature, statement)
         {
-            ValueSignature = valueSignature
+            ValueSignature = valueSignature,
+            OriginalSignature = original.Signature,
+            OriginalValueSignature = original.ValueSignature
         });
         if (primary || unique)
         {
@@ -274,6 +287,16 @@ internal sealed class TableDeclaration
         var depth = 0;
         for (var i = 0; i < tokens.Length; i++)
         {
+            if (i == 1 && IntegerTypes.Any(tokens[0].Is) &&
+                Match(tokens, i, "(") && Match(tokens, i + 2, ")") &&
+                tokens[i + 1].Text.All(char.IsAsciiDigit) &&
+                !(tokens[0].Is("TINYINT") && tokens[i + 1].Is("1")) &&
+                !ContainsTopLevel(tokens, "ZEROFILL"))
+            {
+                // Integer display widths do not change the range. Preserve boolean-like and zero-filled definitions.
+                i += 2;
+                continue;
+            }
             if (i == 0 && (tokens[i].Is("INTEGER") || tokens[i].Is("BOOL") || tokens[i].Is("BOOLEAN")))
             {
                 result.Add(tokens[i] with { Text = tokens[i].Is("INTEGER") ? "INT" : "TINYINT" });
