@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.RegularExpressions;
 using static mydeploy.Schema.Deploy.DesiredSchema;
 
@@ -9,11 +10,17 @@ internal sealed record TablePart(TablePartKind Kind, string Name, string Sql, st
     string? ReferenceTable = null, string[]? Columns = null, string[]? ReferenceColumns = null, bool Unique = false)
 {
     public bool SimpleKey { get; init; }
+    public string ValueSignature { get; init; } = "";
+    public bool IsNullable => Signature.StartsWith("nullable ", StringComparison.Ordinal);
 }
 
 internal sealed class TableDeclaration
 {
     private static readonly Regex NumericLiteral = new(@"^[+-]?[0-9]+(?:\.[0-9]+)?$");
+    private static readonly Regex DefaultNumber = new(@"\A[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:e[+-]?[0-9]+)?\z",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex RadixNumber = new(@"\A(?:0x[0-9a-f]+|0b[01]+)\z",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly string[] NumericDefaultTypes =
     [
         "TINYINT", "SMALLINT", "MEDIUMINT", "INT", "INTEGER", "BIGINT", "DECIMAL", "NUMERIC", "DEC", "FIXED",
@@ -72,7 +79,7 @@ internal sealed class TableDeclaration
         {
             var column = Find(TablePartKind.Column, name) ??
                          throw primary!.Statement.Error($"Primary key column '{name}' is undeclared.");
-            if (column.Signature.StartsWith("nullable ", StringComparison.Ordinal))
+            if (column.IsNullable)
                 _parts[(TablePartKind.Column, name.ToUpperInvariant())] = column with
                 {
                     Signature = "required " + column.Signature[9..]
@@ -231,7 +238,11 @@ internal sealed class TableDeclaration
             definition += " NOT NULL";
             parts = new SqlScript(definition, statement.Source, statement.Settings).Read().Single().Tokens;
         }
-        Add(new TablePart(TablePartKind.Column, name, $"{SqlSyntax.Quote(name)} {definition}", ColumnSignature(parts), statement));
+        var (signature, valueSignature) = ColumnSignatures(statement, parts);
+        Add(new TablePart(TablePartKind.Column, name, $"{SqlSyntax.Quote(name)} {definition}", signature, statement)
+        {
+            ValueSignature = valueSignature
+        });
         if (primary || unique)
         {
             var kind = primary ? TablePartKind.PrimaryKey : TablePartKind.Index;
@@ -245,7 +256,7 @@ internal sealed class TableDeclaration
 
     private static string JoinTokens(SqlToken[] tokens)
     {
-        var result = new System.Text.StringBuilder(tokens[0].Text);
+        var result = new StringBuilder(tokens[0].Text);
         for (var i = 1; i < tokens.Length; i++)
         {
             if (tokens[i - 1].End != tokens[i].Start)
@@ -301,6 +312,107 @@ internal sealed class TableDeclaration
             result.Add(tokens[i]);
         }
         return (nullable ? "nullable " : "required ") + SqlSyntax.Canonical(result, foldIdentifiers: true);
+    }
+
+    private static (string Signature, string ValueSignature) ColumnSignatures(SqlStatement statement, SqlToken[] tokens)
+    {
+        var valueTokens = new List<SqlToken>(tokens.Length);
+        var defaults = new List<SqlToken>();
+        var comments = new List<SqlToken>();
+        var depth = 0;
+        for (var i = 0; i < tokens.Length; i++)
+        {
+            if (depth == 0 && i + 1 < tokens.Length)
+            {
+                if (tokens[i].Is("COMMENT") && tokens[i + 1].Kind == SqlTokenKind.String)
+                {
+                    var comment = NormalizeLiteral(statement.Settings, tokens[i + 1]);
+                    if (comment.Text != "''")
+                    {
+                        comments.Add(tokens[i]);
+                        comments.Add(comment);
+                    }
+                    i++;
+                    continue;
+                }
+                if (tokens[i].Is("DEFAULT") && DefaultValueEnd(statement, tokens, i + 1) is { } end)
+                {
+                    defaults.Add(tokens[i]);
+                    for (var j = i + 1; j <= end; j++)
+                        defaults.Add(end == i + 1 && tokens[j].Kind == SqlTokenKind.String
+                            ? NormalizeLiteral(statement.Settings, tokens[j]) : tokens[j]);
+                    i = end;
+                    continue;
+                }
+            }
+            if (tokens[i].Is("("))
+                depth++;
+            if (tokens[i].Is(")"))
+                depth--;
+            valueTokens.Add(tokens[i]);
+        }
+        var value = ColumnSignature(valueTokens.ToArray());
+        return (ColumnSignature([.. valueTokens, .. defaults, .. comments]), value[(value.IndexOf(' ') + 1)..]);
+    }
+
+    private static SqlToken NormalizeLiteral(SqlSettings settings, SqlToken token)
+    {
+        var text = token.Text;
+        var backslashEscapes = !settings.HasMode("NO_BACKSLASH_ESCAPES");
+        var value = new StringBuilder(text.Length).Append('\'');
+        for (var i = 1; i < text.Length - 1; i++)
+        {
+            var c = text[i];
+            if (c == text[0] && text[i + 1] == c)
+                i++;
+            else if (c == '\\' && backslashEscapes)
+            {
+                c = text[++i];
+                if (c is '%' or '_')
+                    value.Append(@"\\");
+                c = c switch
+                {
+                    '0' => '\0', 'b' => '\b', 'n' => '\n', 'r' => '\r', 't' => '\t', 'Z' => '\x1a', _ => c
+                };
+            }
+            if (c is '\'' or '\\')
+                value.Append(c);
+            value.Append(c);
+        }
+        return token with { Text = value.Append('\'').ToString() };
+    }
+
+    private static int? DefaultValueEnd(SqlStatement statement, SqlToken[] tokens, int start)
+    {
+        var token = tokens[start];
+        if (token.Is("("))
+            return SqlSyntax.ClosingParen(statement, tokens, start);
+        if (token.Kind == SqlTokenKind.String || token.Is("NULL") || token.Is("TRUE") || token.Is("FALSE"))
+            return start;
+        if (token.Kind == SqlTokenKind.Word)
+        {
+            if (token.Is("CURRENT_TIMESTAMP") || token.Is("NOW") || token.Is("LOCALTIME") ||
+                token.Is("LOCALTIMESTAMP"))
+                return Match(tokens, start + 1, "(") ? SqlSyntax.ClosingParen(statement, tokens, start + 1) : start;
+            if (start + 1 < tokens.Length && tokens[start + 1].Kind == SqlTokenKind.String &&
+                (token.Text.StartsWith('_') || token.Is("B") || token.Is("X")))
+                return start + 1;
+            if (RadixNumber.IsMatch(token.Text))
+                return start;
+        }
+        // A sign, decimal point, or exponent sign can span tokens. Exact matching leaves other attributes intact.
+        int? last = null;
+        var number = "";
+        for (var i = start; i < tokens.Length && i < start + 6; i++)
+        {
+            if (tokens[i].Kind is not (SqlTokenKind.Word or SqlTokenKind.Symbol) ||
+                !tokens[i].Text.All(c => char.IsAsciiDigit(c) || c is '.' or '+' or '-' or 'e' or 'E'))
+                break;
+            number += tokens[i].Text;
+            if (DefaultNumber.IsMatch(number))
+                last = i;
+        }
+        return last;
     }
 
     private static bool ContainsTopLevel(SqlToken[] tokens, params string[] words)

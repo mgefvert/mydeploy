@@ -25,7 +25,7 @@ public class SchemaDeployCommand : CommandAction<SchemaDeployCommand.CommandArgs
         [CommandLineOption('q', "quiet", "Suppress SQL output.")]
         public bool Quiet { get; set; }
 
-        [CommandLineOption("violent", "Allow destructive migration steps. This may cause data loss.")]
+        [CommandLineOption("violent", "Allow migration steps that can lose or convert existing values.")]
         public bool Violent { get; set; }
     }
 

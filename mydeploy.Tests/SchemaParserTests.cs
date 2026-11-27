@@ -1,3 +1,4 @@
+using mydeploy.Schema;
 using mydeploy.Schema.Deploy;
 
 namespace mydeploy.Tests;
@@ -5,6 +6,27 @@ namespace mydeploy.Tests;
 [TestClass]
 public class SchemaParserTests
 {
+    [TestMethod]
+    [DataRow("INT", "BIGINT UNSIGNED DEFAULT 0", true)]
+    [DataRow("SMALLINT UNSIGNED", "BIGINT UNSIGNED DEFAULT 0", false)]
+    [DataRow("DECIMAL(6,2)", "DECIMAL(8,5)", true)]
+    [DataRow("DECIMAL(6,2)", "DECIMAL(9,3)", false)]
+    [DataRow("VARCHAR(20) CHARACTER SET utf8mb4", "VARCHAR(40) CHARACTER SET ascii COMMENT 'updated'", true)]
+    [DataRow("VARCHAR(20) DEFAULT 'old' COMMENT 'before'", "VARCHAR(40) COMMENT 'after' DEFAULT 'new'", false)]
+    [DataRow("INT DEFAULT (1 + 2)", "INT DEFAULT (4 + 5)", false)]
+    [DataRow("INT GENERATED ALWAYS AS (id * 2) STORED", "INT GENERATED ALWAYS AS (id * 3) STORED", true)]
+    public void DistinguishesValueConversionsFromSafeColumnChanges(string before, string after, bool destructive)
+    {
+        var live = DesiredSchema.ReadLive([new(SchemaObjectType.Table, "t", $"CREATE TABLE t (id INT, value {before});")],
+            "app", foldTables: false);
+        var desired = new DesiredSchema("app", foldTables: false);
+        desired.Read($"CREATE TABLE t (id INT, value {after});", "schema.sql");
+        desired.Finish();
+
+        var step = DeploymentPlan.Build(desired, live).Steps.Single();
+        Assert.AreEqual(destructive, step.Risk != null, step.Sql);
+    }
+
     [TestMethod]
     [DataRow("CREATE TABLE t (id INT);", "CREATE TABLE t (id INT);", "Duplicate definition")]
     [DataRow("", "/*!80020 DROP TABLE t */;", "Unsupported executable MySQL comment")]

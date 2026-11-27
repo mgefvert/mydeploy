@@ -20,12 +20,15 @@ provided. Every preview is read-only, including with `--violent`.
 
 Omit `--dry-run` to apply the plan. The command prints each migration statement before it runs unless
 `--quiet` is set. If any step requires `--violent`, the entire plan is held until you supply the flag.
-Deploy checks whether potentially destructive table changes would affect existing rows. An empty table can
-be altered or dropped without `--violent`. Deploy uses a MySQL write lock and checks the table again before
-that step, so the account needs `SELECT` and `LOCK TABLES` privileges to use this path. A dry run only reports
-what it sees at the time of the preview. Removing a live view, routine, or trigger still requires `--violent`.
-Before applying changes, deploy checks existing data for common constraint violations and rechecks the
-live schema. MySQL validates each statement as it runs.
+Deploy requires `--violent` for changes that can lose or convert existing values on populated tables. Changes
+to keys, indexes, constraints, column comments and defaults, and lossless type widening can run without it.
+Making a column `NOT NULL` or adding it to a primary key requires all existing values in that column to be
+non-null, even if a default is declared.
+
+Deploy checks existing rows for common constraint violations before applying changes. In cases that rely on
+table emptiness or the absence of `NULL` values, it takes a MySQL write lock and checks again before altering the
+table. These checks require `SELECT` and `LOCK TABLES` privileges. Resolve incompatible data separately, then
+retry the deployment. MySQL validates each statement as it runs.
 
 MySQL commits many DDL statements individually. If a deployment stops midway, the command reports how
 many statements completed. The next run builds its plan from the live schema. A successful run verifies

@@ -38,8 +38,11 @@ internal sealed class DeploymentExecutor(MySqlConnection connection, string defa
     }
 
     public async Task CheckDataAsync(DeploymentPlan plan, CancellationToken ct)
+        => await CheckRowsAsync(plan.Checks, ct);
+
+    private async Task CheckRowsAsync(IReadOnlyList<DeploymentCheck> checks, CancellationToken ct)
     {
-        foreach (var check in plan.Checks)
+        foreach (var check in checks)
         {
             await using var command = new MySqlCommand(check.Sql, connection) { CommandTimeout = 0 };
             if (await command.ExecuteScalarAsync(ct) != null)
@@ -58,13 +61,17 @@ internal sealed class DeploymentExecutor(MySqlConnection connection, string defa
             {
                 operation = $"preparing statement {completed + 1}";
                 await SetContextAsync(step, ct);
-                var table = AllowDestructive ? null : step.EmptyTableGuard;
+                var emptyTable = AllowDestructive ? null : step.EmptyTableGuard;
+                var table = emptyTable ?? step.RowChecks?.Table;
                 if (table != null)
                 {
                     operation = $"checking table {SqlSyntax.Quote(table)} for statement {completed + 1}";
                     await ExecuteAsync($"LOCK TABLES {SqlSyntax.Quote(table)} WRITE", ct);
-                    if (await HasRowsAsync(table, ct))
+                    if (emptyTable != null && await HasRowsAsync(table, ct))
                         throw new DeploymentTableNotEmptyException(table);
+                    // Keep writers out between validation and ALTER. A copying primary-key ALTER can coerce NULLs.
+                    if (step.RowChecks != null)
+                        await CheckRowsAsync(step.RowChecks.Checks, ct);
                 }
                 operation = $"executing statement {completed + 1}";
                 await ExecuteAsync(step.Sql, ct);

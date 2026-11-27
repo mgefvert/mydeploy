@@ -9,15 +9,20 @@ internal sealed record DeploymentStep(string Sql, string? Risk = null)
     public bool UseDelimiter { get; init; }
     public bool IsTableDdl { get; init; }
     public string? EmptyTableGuard { get; init; }
+    public DeploymentTableChecks? RowChecks { get; init; }
 
     public string Render() => SchemaSql.FormatDeploymentObject(Sql, Settings.Collation, Settings.Mode, UseDelimiter).TrimEnd();
 }
 
 internal sealed record DeploymentCheck(string Sql, string Failure);
+internal sealed record DeploymentTableChecks(string Table, IReadOnlyList<DeploymentCheck> Checks);
 
 internal sealed class DeploymentPlan
 {
-    private static readonly Regex Varchar = new(@"^(nullable|required) (varchar|varbinary) \( ([0-9]+) \)(.*)$");
+    private static readonly Regex Varchar = new(@"^(varchar|varbinary) \( ([0-9]+) \)(.*)$");
+    private static readonly Regex Integer = new(@"^(tinyint|smallint|mediumint|int|bigint)(?: \( [0-9]+ \))?(.*)$");
+    private static readonly Regex Decimal = new(@"^decimal \( ([0-9]+) , ([0-9]+) \)(.*)$");
+    private static readonly string[] IntegerTypes = ["tinyint", "smallint", "mediumint", "int", "bigint"];
     private readonly List<DeploymentStep> _steps = [];
     private readonly List<DeploymentCheck> _checks = [];
 
@@ -37,6 +42,8 @@ internal sealed class DeploymentPlan
             if (current != null && CompareTable(table, current) is { } change)
             {
                 existingChanges.Add(desired.Key(table.Type, table.Name), change);
+                if (change.RowChecks != null)
+                    plan._checks.AddRange(change.RowChecks.Checks);
                 plan.CheckTableData(table, current);
             }
         }
@@ -69,7 +76,7 @@ internal sealed class DeploymentPlan
         foreach (var view in liveViews.Reverse())
         {
             if (desired.Find(view.Type, view.Name) == null)
-                plan.Drop(view, "Removes a live view.");
+                plan.Drop(view);
             else if (affectedLiveViews.Contains(live.Key(view.Type, view.Name)))
             {
                 plan.Drop(view);
@@ -92,7 +99,7 @@ internal sealed class DeploymentPlan
         foreach (var group in changedTriggerGroups)
         {
             foreach (var trigger in liveTriggerGroups.GetValueOrDefault(group, []).Reverse())
-                plan.Drop(trigger, desired.Find(trigger.Type, trigger.Name) == null ? "Removes a live trigger." : null);
+                plan.Drop(trigger);
         }
 
         var droppedKeys = new HashSet<(ObjectKey Table, string Key)>();
@@ -104,13 +111,7 @@ internal sealed class DeploymentPlan
                 if (TableChanges(table.Name) || TableChanges(key.ReferenceTable!) || wanted?.Signature != key.Signature)
                 {
                     droppedKeys.Add((desired.Key(table.Type, table.Name), key.Name.ToUpperInvariant()));
-                    plan._steps.Add(new DeploymentStep(
-                        $"ALTER TABLE {SqlSyntax.Quote(table.Name)} DROP FOREIGN KEY {SqlSyntax.Quote(key.Name)}",
-                        wanted == null ? "Removes a live foreign key constraint." : null)
-                    {
-                        IsTableDdl = true,
-                        EmptyTableGuard = wanted == null ? table.Name : null
-                    });
+                    plan.Add($"ALTER TABLE {SqlSyntax.Quote(table.Name)} DROP FOREIGN KEY {SqlSyntax.Quote(key.Name)}", tableDdl: true);
                 }
             }
         }
@@ -143,7 +144,7 @@ internal sealed class DeploymentPlan
         foreach (var type in new[] { SchemaObjectType.Function, SchemaObjectType.Procedure })
         {
             foreach (var routine in Ordered(live, type).Where(routine => desired.Find(type, routine.Name) == null))
-                plan.Drop(routine, $"Removes a live {type.ToString().ToLowerInvariant()}.");
+                plan.Drop(routine);
             foreach (var routine in Ordered(desired, type))
             {
                 var current = live.Find(type, routine.Name);
@@ -171,10 +172,12 @@ internal sealed class DeploymentPlan
     {
         var planned = new List<string>();
         var risks = new SortedSet<string>(StringComparer.Ordinal);
+        var nullChecks = new List<DeploymentCheck>();
         var columns = Parts(wanted, TablePartKind.Column);
         var currentColumns = Parts(current, TablePartKind.Column);
         var desiredTable = wanted.Table!;
         var liveTable = current.Table!;
+        var modifiesExistingColumns = false;
 
         foreach (var part in current.Table!.Parts.Where(part => part.Kind != TablePartKind.ForeignKey))
         {
@@ -191,8 +194,6 @@ internal sealed class DeploymentPlan
             });
             if (part.Kind == TablePartKind.Column)
                 risks.Add($"Drops column {name} and its data.");
-            else if ((part.Kind is TablePartKind.Check || part.Unique) && replacement == null)
-                risks.Add($"Removes constraint {name}.");
         }
 
         var remainingOrder = currentColumns.Where(column => desiredTable.Find(column.Kind, column.Name) != null)
@@ -208,9 +209,17 @@ internal sealed class DeploymentPlan
                 planned.Add("ADD COLUMN " + column.Sql + position);
             else if (moved || before.Signature != column.Signature)
             {
+                modifiesExistingColumns = true;
                 planned.Add("MODIFY COLUMN " + column.Sql + (moved ? position : ""));
-                if (before.Signature != column.Signature && !ProvenWidening(before, column))
+                if (before.ValueSignature != column.ValueSignature && !ProvenWidening(before, column))
                     risks.Add($"Changes column {SqlSyntax.Quote(column.Name)} with a possible loss or conversion of data.");
+                if (before.IsNullable && !column.IsNullable)
+                {
+                    var table = SqlSyntax.Quote(current.Name);
+                    var name = SqlSyntax.Quote(column.Name);
+                    nullChecks.Add(new DeploymentCheck($"SELECT 1 FROM {table} WHERE {name} IS NULL LIMIT 1",
+                        $"Column {table}.{name} contains NULL values."));
+                }
             }
             if (oldPosition >= 0)
                 remainingOrder.RemoveAt(oldPosition);
@@ -233,12 +242,13 @@ internal sealed class DeploymentPlan
             if (option is "CHARSET" or "COLLATE")
             {
                 planned.Add($"{(option == "CHARSET" ? "DEFAULT CHARACTER SET" : "DEFAULT COLLATE")} = {value}");
-                risks.Add($"Changes the table's {option} setting.");
+                if (modifiesExistingColumns)
+                    risks.Add($"Changes the table's {option} setting while modifying existing columns.");
             }
             else
             {
                 planned.Add($"{option} = {value}");
-                if (option is not "COMMENT")
+                if (option == "ENGINE")
                     risks.Add($"Changes the table's {option} setting.");
             }
         }
@@ -249,24 +259,14 @@ internal sealed class DeploymentPlan
         {
             Settings = wanted.Statement.Settings,
             IsTableDdl = true,
-            EmptyTableGuard = risks.Count == 0 ? null : current.Name
+            EmptyTableGuard = risks.Count == 0 ? null : current.Name,
+            RowChecks = nullChecks.Count == 0 ? null : new DeploymentTableChecks(current.Name, nullChecks)
         };
     }
 
     private void CheckTableData(SchemaDeclaration wanted, SchemaDeclaration current)
     {
         var table = SqlSyntax.Quote(current.Name);
-        foreach (var column in Parts(wanted, TablePartKind.Column))
-        {
-            if (column.Signature.StartsWith("required ", StringComparison.Ordinal) &&
-                current.Table!.Find(column.Kind, column.Name)?.Signature.StartsWith("nullable ", StringComparison.Ordinal) == true)
-            {
-                var name = SqlSyntax.Quote(column.Name);
-                _checks.Add(new DeploymentCheck($"SELECT 1 FROM {table} WHERE {name} IS NULL LIMIT 1",
-                    $"Column {table}.{name} contains NULL values."));
-            }
-        }
-
         foreach (var key in wanted.Table!.Parts.Where(part => part.Unique && part.SimpleKey))
         {
             if (key.Signature == current.Table!.Find(key.Kind, key.Name)?.Signature ||
@@ -305,18 +305,34 @@ internal sealed class DeploymentPlan
     private static bool UnchangedValueColumns(IEnumerable<string> names, TableDeclaration desired, TableDeclaration live) =>
         names.All(name => desired.Find(TablePartKind.Column, name) is { } wanted &&
                           live.Find(TablePartKind.Column, name) is { } current &&
-                          AfterNullability(wanted.Signature) == AfterNullability(current.Signature));
-
-    private static string AfterNullability(string signature) => signature[(signature.IndexOf(' ') + 1)..];
+                          wanted.ValueSignature == current.ValueSignature);
 
     private static bool ProvenWidening(TablePart before, TablePart after)
     {
-        var oldSize = Varchar.Match(before.Signature);
-        var newSize = Varchar.Match(after.Signature);
-        return oldSize.Success && newSize.Success && oldSize.Groups[1].Value == newSize.Groups[1].Value &&
-               oldSize.Groups[2].Value == newSize.Groups[2].Value && oldSize.Groups[4].Value == newSize.Groups[4].Value &&
-               int.TryParse(oldSize.Groups[3].Value, out var oldLength) && int.TryParse(newSize.Groups[3].Value, out var newLength) &&
-               newLength > oldLength;
+        var oldType = before.ValueSignature;
+        var newType = after.ValueSignature;
+        var oldInteger = Integer.Match(oldType);
+        var newInteger = Integer.Match(newType);
+        if (oldInteger.Success && newInteger.Success && oldInteger.Groups[2].Value == newInteger.Groups[2].Value &&
+            oldInteger.Groups[2].Value is "" or " unsigned")
+            return Array.IndexOf(IntegerTypes, newInteger.Groups[1].Value) > Array.IndexOf(IntegerTypes, oldInteger.Groups[1].Value);
+
+        var oldSize = Varchar.Match(oldType);
+        var newSize = Varchar.Match(newType);
+        if (oldSize.Success && newSize.Success && oldSize.Groups[1].Value == newSize.Groups[1].Value &&
+            oldSize.Groups[3].Value == newSize.Groups[3].Value &&
+            int.TryParse(oldSize.Groups[2].Value, out var oldLength) && int.TryParse(newSize.Groups[2].Value, out var newLength))
+            return newLength > oldLength;
+
+        var oldDecimal = Decimal.Match(oldType);
+        var newDecimal = Decimal.Match(newType);
+        return oldDecimal.Success && newDecimal.Success && oldDecimal.Groups[3].Value == newDecimal.Groups[3].Value &&
+               oldDecimal.Groups[3].Value is "" or " unsigned" &&
+               int.TryParse(oldDecimal.Groups[1].Value, out var oldPrecision) &&
+               int.TryParse(newDecimal.Groups[1].Value, out var newPrecision) &&
+               int.TryParse(oldDecimal.Groups[2].Value, out var oldScale) &&
+               int.TryParse(newDecimal.Groups[2].Value, out var newScale) &&
+               newScale >= oldScale && newPrecision - newScale >= oldPrecision - oldScale;
     }
 
     private static void ValidateReferences(DesiredSchema desired, SchemaDeclaration[] tables)

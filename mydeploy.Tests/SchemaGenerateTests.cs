@@ -251,6 +251,72 @@ public class SchemaGenerateTests
     }
 
     [TestMethod]
+    public async Task AppliesValuePreservingChangesToPopulatedTablesWithoutViolent()
+    {
+        var schema = $"mydeploy_test_{Guid.NewGuid():N}_safe";
+        var project = Directory.CreateTempSubdirectory("mydeploy-safe-");
+        await RunSqlAsync($"CREATE DATABASE {schema};");
+        try
+        {
+            await RunSqlAsync("""
+                CREATE TABLE parents (id INT PRIMARY KEY);
+                INSERT INTO parents VALUES (1);
+                CREATE TABLE items (
+                    id INT PRIMARY KEY, alternate INT, relax INT NOT NULL, tighten INT,
+                    note VARCHAR(20) DEFAULT 'old' COMMENT 'old comment',
+                    default_only INT DEFAULT 1, count_value SMALLINT UNSIGNED, name VARCHAR(8),
+                    amount DECIMAL(6,2), parent_id INT, tag INT,
+                    UNIQUE KEY ux_tag (tag), KEY idx_old (relax),
+                    CONSTRAINT check_tag CHECK (tag > 0),
+                    CONSTRAINT fk_items_parent FOREIGN KEY (parent_id) REFERENCES parents (id)
+                );
+                INSERT INTO items VALUES (1, 11, 12, 13, 'existing', 14, 65000, 'short', 9999.25, 1, 15);
+                CREATE VIEW old_view AS SELECT id FROM items;
+                CREATE PROCEDURE old_proc() SELECT 1;
+                CREATE TRIGGER old_trigger BEFORE INSERT ON items FOR EACH ROW SET NEW.tag = NEW.tag;
+                """, schema);
+            var rows = await RunSqlAsync("SELECT * FROM items;", schema);
+            await File.WriteAllTextAsync(Path.Combine(project.FullName, "schema.sql"), """
+                CREATE TABLE parents (id INT PRIMARY KEY);
+                CREATE TABLE items (
+                    id INT NOT NULL, alternate INT, relax INT DEFAULT 4, tighten INT NOT NULL,
+                    note VARCHAR(20) COMMENT 'Bob''s comment' DEFAULT 'new',
+                    default_only INT, count_value INT UNSIGNED, name VARCHAR(40),
+                    amount DECIMAL(9,3), parent_id INT, tag INT,
+                    PRIMARY KEY (alternate), UNIQUE KEY ux_parent_tag (parent_id, tag), KEY idx_new (relax, tag)
+                );
+                """);
+
+            var preview = await PlanAsync(schema, project.FullName);
+            Assert.AreEqual(0, preview.Code, preview.Output + preview.Error);
+            StringAssert.Contains(preview.Output, "DROP PRIMARY KEY");
+            StringAssert.Contains(preview.Output, "DROP FOREIGN KEY");
+            StringAssert.Contains(preview.Output, "DROP CHECK");
+            Assert.IsFalse(preview.Error.Contains("Destructive step", StringComparison.Ordinal));
+
+            var applied = await DeployAsync(schema, project.FullName);
+            Assert.AreEqual(0, applied.Code, applied.Output + applied.Error);
+            StringAssert.Contains(applied.Error, "Verified the target schema.");
+            var after = await RunSqlAsync("SELECT * FROM items;", schema);
+            // DECIMAL is rendered with the new scale. Its numeric value stays the same.
+            Assert.AreEqual(rows.Replace("9999.25\t", "9999.250\t", StringComparison.Ordinal), after);
+            Assert.AreEqual("Bob's comment", await RunSqlAsync("""
+                SELECT column_comment FROM information_schema.columns
+                WHERE table_schema = DATABASE() AND table_name = 'items' AND column_name = 'note';
+                """, schema));
+            Assert.AreEqual("alternate", await RunSqlAsync("""
+                SELECT column_name FROM information_schema.statistics
+                WHERE table_schema = DATABASE() AND table_name = 'items' AND index_name = 'PRIMARY';
+                """, schema));
+        }
+        finally
+        {
+            try { await RunSqlAsync($"DROP DATABASE {schema};"); }
+            finally { project.Delete(recursive: true); }
+        }
+    }
+
+    [TestMethod]
     public async Task EmptyTablesAllowNarrowingAndDropsWithoutViolent()
     {
         var schema = $"mydeploy_test_{Guid.NewGuid():N}_empty";
@@ -306,7 +372,10 @@ public class SchemaGenerateTests
     }
 
     [TestMethod]
-    public async Task RechecksEmptyTableAfterWaitingForAConcurrentWriter()
+    [DataRow(false, 2, "now contains data", "DROP COLUMN", "23")]
+    [DataRow(true, 1, "contains NULL values", "ADD PRIMARY KEY", "null")]
+    public async Task RechecksRowsAfterWaitingForAConcurrentWriter(bool addPrimaryKey, int exitCode, string error, string ddl,
+        string preservedValue)
     {
         var schema = $"mydeploy_test_{Guid.NewGuid():N}_writer";
         var project = Directory.CreateTempSubdirectory("mydeploy-writer-");
@@ -314,13 +383,16 @@ public class SchemaGenerateTests
         try
         {
             await RunSqlAsync("CREATE TABLE items (id INT PRIMARY KEY, old_value INT);", schema);
-            await File.WriteAllTextAsync(Path.Combine(project.FullName, "schema.sql"), "CREATE TABLE items (id INT PRIMARY KEY);");
+            await File.WriteAllTextAsync(Path.Combine(project.FullName, "schema.sql"), addPrimaryKey
+                ? "CREATE TABLE items (id INT NOT NULL, old_value INT, PRIMARY KEY (old_value));"
+                : "CREATE TABLE items (id INT PRIMARY KEY);");
             var connectionString = MySqlConnectionOptions.Build(
                 new ConnectionArgs { Database = schema, Connection = LoginPath }, new MySqlCnfReader());
             await using var writer = new MySqlConnection(connectionString);
             await writer.OpenAsync();
             await using var transaction = await writer.BeginTransactionAsync();
-            await using var insert = new MySqlCommand("INSERT INTO items VALUES (1, 23)", writer, transaction);
+            await using var insert = new MySqlCommand("INSERT INTO items VALUES (1, @value)", writer, transaction);
+            insert.Parameters.AddWithValue("@value", addPrimaryKey ? DBNull.Value : (object)23);
             await insert.ExecuteNonQueryAsync();
 
             var deploy = DeployAsync(schema, project.FullName);
@@ -343,10 +415,10 @@ public class SchemaGenerateTests
             var blocked = await deploy;
 
             Assert.IsTrue(waitingForLock, blocked.Output + blocked.Error);
-            Assert.AreEqual(2, blocked.Code, blocked.Output + blocked.Error);
-            StringAssert.Contains(blocked.Error, "now contains data");
-            Assert.IsFalse(blocked.Output.Contains("DROP COLUMN", StringComparison.Ordinal));
-            Assert.AreEqual("23", await RunSqlAsync("SELECT old_value FROM items;", schema));
+            Assert.AreEqual(exitCode, blocked.Code, blocked.Output + blocked.Error);
+            StringAssert.Contains(blocked.Error, error);
+            Assert.IsFalse(blocked.Output.Contains(ddl, StringComparison.Ordinal));
+            Assert.AreEqual(preservedValue, await RunSqlAsync("SELECT IFNULL(CAST(old_value AS CHAR), 'null') FROM items;", schema));
         }
         finally
         {
@@ -384,11 +456,26 @@ public class SchemaGenerateTests
             Assert.AreEqual("", orphan.Output);
 
             await File.WriteAllTextAsync(files,
-                existing.Replace("parent_id INT,", "parent_id INT NOT NULL,", StringComparison.Ordinal) + wouldCreate);
-            var nulls = await DeployAsync(schema, project.FullName, "--violent");
+                existing.Replace("parent_id INT,", "parent_id INT NOT NULL DEFAULT 0,", StringComparison.Ordinal) + wouldCreate);
+            var nulls = await DeployAsync(schema, project.FullName);
             Assert.AreEqual(1, nulls.Code, nulls.Output + nulls.Error);
             StringAssert.Contains(nulls.Error, "contains NULL values");
             Assert.AreEqual("", nulls.Output);
+            var violent = await DeployAsync(schema, project.FullName, "--violent");
+            Assert.AreEqual(1, violent.Code, violent.Output + violent.Error);
+            StringAssert.Contains(violent.Error, "contains NULL values");
+            Assert.AreEqual("1", await RunSqlAsync("SELECT COUNT(*) FROM records WHERE parent_id IS NULL;", schema));
+
+            await File.WriteAllTextAsync(files, existing.Replace(
+                "id INT PRIMARY KEY, parent_id INT, code VARCHAR(10)", "id INT NOT NULL, parent_id INT, code VARCHAR(10), PRIMARY KEY (parent_id)",
+                StringComparison.Ordinal) + wouldCreate);
+            var primary = await DeployAsync(schema, project.FullName);
+            Assert.AreEqual(1, primary.Code, primary.Output + primary.Error);
+            StringAssert.Contains(primary.Error, "contains NULL values");
+            Assert.AreEqual("id", await RunSqlAsync("""
+                SELECT column_name FROM information_schema.statistics
+                WHERE table_schema = DATABASE() AND table_name = 'records' AND index_name = 'PRIMARY';
+                """, schema));
             Assert.AreEqual("0", await RunSqlAsync("""
                 SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'before_records';
                 """, schema));
