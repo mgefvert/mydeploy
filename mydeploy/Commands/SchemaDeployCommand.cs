@@ -11,6 +11,7 @@ namespace mydeploy.Commands;
 [CommandAction(["schema", "deploy"], "Deploy a local .sql schema to a MySQL database", [
     "Compare local schema declarations to the target database and apply the planned migration.",
     "Use --dry-run for a read-only preview or --quiet to suppress SQL output.",
+    "Objects absent from the project are kept unless --remove-missing-objects is specified.",
     "A destructive plan exits with code 2 before applying any changes unless --violent is specified."
 ])]
 public class SchemaDeployCommand : CommandAction<SchemaDeployCommand.CommandArgs>
@@ -24,6 +25,9 @@ public class SchemaDeployCommand : CommandAction<SchemaDeployCommand.CommandArgs
 
         [CommandLineOption('q', "quiet", "Suppress SQL output.")]
         public bool Quiet { get; set; }
+
+        [CommandLineOption("remove-missing-objects", "Remove server objects absent from the project.")]
+        public bool RemoveMissingObjects { get; set; }
 
         [CommandLineOption("violent", "Allow migration steps that can lose or convert existing values.")]
         public bool Violent { get; set; }
@@ -54,7 +58,7 @@ public class SchemaDeployCommand : CommandAction<SchemaDeployCommand.CommandArgs
 
             var definitions = await SchemaReader.ReadAsync(connection, ct);
             var live = DesiredSchema.ReadLive(definitions, connection.Database, foldTables);
-            var plan = DeploymentPlan.Build(desired, live);
+            var plan = DeploymentPlan.Build(desired, live, Args.RemoveMissingObjects);
             var count = plan.Steps.Count;
             if (count == 0)
             {
@@ -93,7 +97,7 @@ public class SchemaDeployCommand : CommandAction<SchemaDeployCommand.CommandArgs
             if (!await executor.ApplyAsync(plan, ct))
                 return 1;
 
-            return await VerifyAsync(connection, desired, foldTables, count, ct);
+            return await VerifyAsync(connection, desired, foldTables, count, Args.RemoveMissingObjects, ct);
         }
         catch (DeploymentTableNotEmptyException ex)
         {
@@ -139,12 +143,13 @@ public class SchemaDeployCommand : CommandAction<SchemaDeployCommand.CommandArgs
     }
 
     private static async Task<int> VerifyAsync(MySqlConnection connection, DesiredSchema desired, bool foldTables,
-        int applied, CancellationToken ct)
+        int applied, bool removeMissingObjects, CancellationToken ct)
     {
         try
         {
             var definitions = await SchemaReader.ReadAsync(connection, ct);
-            var remaining = DeploymentPlan.Build(desired, DesiredSchema.ReadLive(definitions, connection.Database, foldTables));
+            var remaining = DeploymentPlan.Build(desired, DesiredSchema.ReadLive(definitions, connection.Database, foldTables),
+                removeMissingObjects);
             if (remaining.Steps.Count != 0)
             {
                 Console.Error.WriteLine($"Applied {applied} migration statements, but verification found {remaining.Steps.Count} remaining changes.");

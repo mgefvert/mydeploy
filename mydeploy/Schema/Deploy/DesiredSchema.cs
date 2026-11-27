@@ -21,6 +21,14 @@ internal sealed record SchemaDeclaration(SchemaObjectType Type, string Name, Sql
                                SqlSyntax.Quote(Name) + " " + (TriggerOrderIndex is { } start && TriggerBodyIndex is { } end
                                    ? Statement.Text(Statement.Tokens[BodyIndex..start]) + " " + Statement.Text(Statement.Tokens[end..])
                                    : Statement.Text(BodyTokens));
+
+    public string CreateOrderedTriggerSql(string orderClause)
+    {
+        var body = TriggerBodyIndex!.Value;
+        return "CREATE " + Statement.Text(Statement.Tokens[PrefixIndex..NameIndex]) + " " + SqlSyntax.Quote(Name) + " " +
+               Statement.Text(Statement.Tokens[BodyIndex..(TriggerOrderIndex ?? body)]) + " " + orderClause + " " +
+               Statement.Text(Statement.Tokens[body..]);
+    }
 }
 
 internal sealed class DesiredSchema(string database, bool foldTables)

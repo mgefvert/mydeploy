@@ -19,6 +19,9 @@ public class ConnectionArgs
     
     [CommandLineOption('s', "server", "MySQL remote server name.")]
     public string? Server { get; set; }
+
+    [CommandLineOption("port", "MySQL TCP port. Defaults to 3306.")]
+    public int? Port { get; set; }
     
     [CommandLineOption("password", "MySQL password.")]
     public string? Password { get; set; }

@@ -9,6 +9,8 @@ internal static class MySqlConnectionOptions
     {
         if (string.IsNullOrWhiteSpace(args.Database))
             throw new ArgumentException("Specify a MySQL database with --database.");
+        if (args.Port is < 1 or > 65535)
+            throw new ArgumentException("Specify a MySQL port between 1 and 65535.");
 
         MySqlCnfReader.Parameters? login = null;
         if (args.Connection != null)
@@ -31,6 +33,7 @@ internal static class MySqlConnectionOptions
         return new MySqlConnectionStringBuilder
         {
             Server = args.Server ?? login?.Host ?? "localhost",
+            Port = (uint)(args.Port ?? 3306),
             UserID = user,
             Password = args.Password ?? login?.Password ?? "",
             Database = args.Database,

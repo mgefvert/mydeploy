@@ -20,6 +20,12 @@ provided. Every preview is read-only, including with `--violent`.
 
 Omit `--dry-run` to apply the plan. The command prints each migration statement before it runs unless
 `--quiet` is set. If any step requires `--violent`, the entire plan is held until you supply the flag.
+
+By default, deploy keeps server tables, views, routines, and triggers that have no declaration in the project.
+Use `--remove-missing-objects` to remove those objects and make the schema match the project. Dropping a
+populated table still requires `--violent`. Columns, indexes, and constraints inside a declared table are
+reconciled in either mode. A declared foreign key can reference a retained server table.
+
 Deploy requires `--violent` for changes that can lose or convert existing values on populated tables. Changes
 to keys, indexes, constraints, column comments and defaults, and lossless type widening can run without it.
 Making a column `NOT NULL` or adding it to a primary key requires all existing values in that column to be
@@ -32,7 +38,7 @@ retry the deployment. MySQL validates each statement as it runs.
 
 MySQL commits many DDL statements individually. If a deployment stops midway, the command reports how
 many statements completed. The next run builds its plan from the live schema. A successful run verifies
-that the target matches the project. The planner compares stored-program text and creation settings,
+that the declared objects match the project. The planner compares stored-program text and creation settings,
 so semantically equivalent complex queries can still appear as replacements.
 
 ## Local testing
@@ -52,3 +58,24 @@ executable path in `MYSQL_CLIENT` if set. It creates and removes uniquely named 
 and writes its exports to a temporary directory.
 
 To run the database-free tests alone, use `dotnet test --filter "TestCategory!=MySql"`.
+
+### Docker database matrix
+
+From PowerShell, run the same suite against MySQL 8.0, 8.4, 9.7, and `latest`, and MariaDB 10.11, 11.4, and 11.8.
+
+```powershell
+./scripts/test-database-matrix.ps1
+./scripts/test-database-matrix.ps1 -Images 'mysql:8.0', 'mariadb:11.8'
+```
+
+On Windows, you can launch the runner with a process-only execution policy if script execution is restricted.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/test-database-matrix.ps1
+```
+
+The runner uses a Linux container on a random loopback port for each image. It reports the server version and result,
+removes the container and its anonymous data volume, and exits nonzero if any target fails. Docker runs the SQL client
+inside each container. The matrix uses disposable credentials and leaves the local `root.local` setup in place.
+The servers use their image defaults, and MariaDB runs serve as compatibility checks. Use `--port` when
+connecting mydeploy to a server on a nondefault TCP port.

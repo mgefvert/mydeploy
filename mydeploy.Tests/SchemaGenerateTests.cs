@@ -10,6 +10,11 @@ public class SchemaGenerateTests
 {
     private const string LoginPath = "root.local";
     private static readonly string Mysql = Environment.GetEnvironmentVariable("MYSQL_CLIENT") ?? "mysql";
+    private static readonly string? Container = Environment.GetEnvironmentVariable("MYDEPLOY_TEST_CONTAINER");
+    private static readonly string FixtureCollation = Container != null && Mysql == "mariadb"
+        ? "utf8mb4_unicode_ci" : "utf8mb4_0900_ai_ci";
+    private static readonly string[] ConnectionOptions = Container == null ? ["--login-path", LoginPath] :
+        ["--server", "127.0.0.1", "--port", MatrixVariable("PORT"), "--user", "root", "--password", MatrixVariable("PASSWORD")];
     private static readonly string[] GroupedFiles =
     [
         "tables/accounts.sql", "tables/events.sql", "tables/tick`name.sql",
@@ -34,10 +39,10 @@ public class SchemaGenerateTests
 
         try
         {
-            TestContext.WriteLine($"MySQL {await RunSqlAsync("SELECT VERSION();")}");
+            TestContext.WriteLine($"Server version {await RunSqlAsync("SELECT VERSION();")}");
             foreach (var database in new[] { source, target })
             {
-                await RunSqlAsync($"CREATE DATABASE {database} CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;");
+                await RunSqlAsync($"CREATE DATABASE {database} CHARACTER SET utf8mb4 COLLATE {FixtureCollation};");
                 created.Add(database);
             }
 
@@ -92,8 +97,12 @@ public class SchemaGenerateTests
             CollectionAssert.AreEquivalent(GroupedFiles, GetSqlFiles(replayed));
             foreach (var file in GroupedFiles)
             {
-                CollectionAssert.AreEqual(await File.ReadAllBytesAsync(Path.Combine(grouped, file)),
-                    await File.ReadAllBytesAsync(Path.Combine(replayed, file)), file);
+                var originalPath = Path.Combine(grouped, file);
+                var replayedPath = Path.Combine(replayed, file);
+                var originalBytes = await File.ReadAllBytesAsync(originalPath);
+                var replayedBytes = await File.ReadAllBytesAsync(replayedPath);
+                Assert.IsTrue(originalBytes.AsSpan().SequenceEqual(replayedBytes),
+                    $"{file} differs after replay.\nOriginal:\n{Encoding.UTF8.GetString(originalBytes)}\nReplayed:\n{Encoding.UTF8.GetString(replayedBytes)}");
             }
 
             var output = await RunSqlAsync("""
@@ -130,7 +139,7 @@ public class SchemaGenerateTests
     {
         var schema = $"mydeploy_test_{Guid.NewGuid():N}_deploy";
         var project = Directory.CreateTempSubdirectory("mydeploy-plan-");
-        await RunSqlAsync($"CREATE DATABASE {schema} CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;");
+        await RunSqlAsync($"CREATE DATABASE {schema} CHARACTER SET utf8mb4 COLLATE {FixtureCollation};");
         try
         {
             Directory.CreateDirectory(Path.Combine(project.FullName, "tables"));
@@ -200,8 +209,7 @@ public class SchemaGenerateTests
             var alter = await PlanAsync(schema, project.FullName);
             Assert.AreEqual(0, alter.Code, alter.Output + alter.Error);
             StringAssert.Contains(alter.Output, "ADD COLUMN `label` VARCHAR(20)");
-            Assert.IsTrue(alter.Output.IndexOf("DROP FOREIGN KEY", StringComparison.Ordinal) <
-                          alter.Output.IndexOf("ADD COLUMN", StringComparison.Ordinal));
+            Assert.IsFalse(alter.Output.Contains("DROP FOREIGN KEY", StringComparison.Ordinal));
             var quietApply = await DeployAsync(schema, project.FullName, "-q");
             Assert.AreEqual(0, quietApply.Code, quietApply.Output + quietApply.Error);
             Assert.AreEqual("", quietApply.Output);
@@ -212,16 +220,19 @@ public class SchemaGenerateTests
 
             File.Delete(addition);
             await RunSqlAsync("CREATE TABLE stale (id INT PRIMARY KEY); INSERT INTO stale VALUES (42);", schema);
-            var destructive = await PlanAsync(schema, project.FullName);
+            var preserve = await PlanAsync(schema, project.FullName, "--violent");
+            Assert.AreEqual(0, preserve.Code, preserve.Output + preserve.Error);
+            Assert.IsFalse(preserve.Output.Contains("DROP TABLE", StringComparison.Ordinal));
+            var destructive = await PlanAsync(schema, project.FullName, "--remove-missing-objects");
             Assert.AreEqual(2, destructive.Code, destructive.Output + destructive.Error);
             StringAssert.Contains(destructive.Output, "DROP TABLE `stale`;");
             StringAssert.Contains(destructive.Error, "Destructive step");
-            var violentPreview = await PlanAsync(schema, project.FullName, "--violent", "--quiet");
+            var violentPreview = await PlanAsync(schema, project.FullName, "--remove-missing-objects", "--violent", "--quiet");
             Assert.AreEqual(0, violentPreview.Code, violentPreview.Output + violentPreview.Error);
             Assert.AreEqual("", violentPreview.Output);
 
             await File.WriteAllTextAsync(addition, "CREATE TABLE fresh (id INT PRIMARY KEY);");
-            var blocked = await DeployAsync(schema, project.FullName);
+            var blocked = await DeployAsync(schema, project.FullName, "--remove-missing-objects");
             Assert.AreEqual(2, blocked.Code, blocked.Output + blocked.Error);
             StringAssert.Contains(blocked.Output, "DROP TABLE `stale`;");
             StringAssert.Contains(blocked.Error, "No migration SQL was executed.");
@@ -230,7 +241,12 @@ public class SchemaGenerateTests
                 SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'fresh';
                 """, schema));
 
-            var violent = await DeployAsync(schema, project.FullName, "--violent", "--quiet");
+            var defaultDeploy = await DeployAsync(schema, project.FullName, "--quiet");
+            Assert.AreEqual(0, defaultDeploy.Code, defaultDeploy.Output + defaultDeploy.Error);
+            Assert.AreEqual("42", await RunSqlAsync("SELECT id FROM stale;", schema));
+            Assert.AreEqual("0", await RunSqlAsync("SELECT COUNT(*) FROM fresh;", schema));
+
+            var violent = await DeployAsync(schema, project.FullName, "--remove-missing-objects", "--violent", "--quiet");
             Assert.AreEqual(0, violent.Code, violent.Output + violent.Error);
             Assert.AreEqual("", violent.Output);
             Assert.AreEqual("fresh", await RunSqlAsync("""
@@ -242,6 +258,106 @@ public class SchemaGenerateTests
             var rejected = await PlanAsync(schema, project.FullName);
             Assert.AreNotEqual(0, rejected.Code);
             StringAssert.Contains(rejected.Output + rejected.Error, "invalid.sql:2:");
+        }
+        finally
+        {
+            try { await RunSqlAsync($"DROP DATABASE {schema};"); }
+            finally { project.Delete(recursive: true); }
+        }
+    }
+
+    [TestMethod]
+    public async Task LeavesDependenciesAndUnmanagedTriggerOrderInPlace()
+    {
+        var schema = $"mydeploy_test_{Guid.NewGuid():N}_dependencies";
+        var project = Directory.CreateTempSubdirectory("mydeploy-dependencies-");
+        await RunSqlAsync($"CREATE DATABASE {schema};");
+        try
+        {
+            await RunSqlAsync("""
+                CREATE TABLE parents (id INT PRIMARY KEY);
+                CREATE TABLE items (
+                    id INT PRIMARY KEY, parent_id INT COMMENT 'before',
+                    CONSTRAINT fk_parent FOREIGN KEY (parent_id) REFERENCES parents (id)
+                );
+                CREATE VIEW item_ids AS SELECT id FROM items;
+                CREATE TRIGGER chosen BEFORE INSERT ON items FOR EACH ROW SET NEW.id = NEW.id + 1;
+                CREATE TRIGGER server_anchor BEFORE INSERT ON items FOR EACH ROW SET NEW.id = NEW.id * 2;
+                """, schema);
+            var path = Path.Combine(project.FullName, "schema.sql");
+            const string local = """
+                CREATE TABLE items (
+                    id INT PRIMARY KEY, parent_id INT COMMENT 'after',
+                    CONSTRAINT fk_parent FOREIGN KEY (parent_id) REFERENCES parents (id)
+                );
+                CREATE VIEW item_ids AS SELECT id FROM items;
+                CREATE TRIGGER chosen BEFORE INSERT ON items FOR EACH ROW PRECEDES server_anchor SET NEW.id = NEW.id + 1;
+                """;
+            await File.WriteAllTextAsync(path, local);
+
+            var exact = await PlanAsync(schema, project.FullName, "--remove-missing-objects");
+            Assert.AreEqual(1, exact.Code, exact.Output + exact.Error);
+            StringAssert.Contains(exact.Error, "Referenced table 'parents' is undeclared.");
+            var preview = await PlanAsync(schema, project.FullName);
+            Assert.AreEqual(0, preview.Code, preview.Output + preview.Error);
+            Assert.AreEqual("ALTER TABLE `items`\n  MODIFY COLUMN `parent_id` INT COMMENT 'after';",
+                preview.Output.Replace("\r\n", "\n", StringComparison.Ordinal));
+
+            var applied = await DeployAsync(schema, project.FullName);
+            Assert.AreEqual(0, applied.Code, applied.Output + applied.Error);
+            Assert.AreEqual("4", await RunSqlAsync("INSERT INTO items VALUES (1, NULL); SELECT id FROM item_ids;", schema));
+
+            await File.WriteAllTextAsync(path, local.Replace(
+                "PRECEDES server_anchor SET NEW.id = NEW.id + 1", "FOLLOWS server_anchor SET NEW.id = NEW.id + 2",
+                StringComparison.Ordinal));
+            var reordered = await DeployAsync(schema, project.FullName);
+            Assert.AreEqual(0, reordered.Code, reordered.Output + reordered.Error);
+            StringAssert.Contains(reordered.Output, "DROP TRIGGER `chosen`;");
+            StringAssert.Contains(reordered.Output, "FOLLOWS `server_anchor`");
+            Assert.IsFalse(reordered.Output.Contains("DROP TRIGGER `server_anchor`", StringComparison.Ordinal));
+            Assert.AreEqual("8", await RunSqlAsync("INSERT INTO items VALUES (3, NULL); SELECT MAX(id) FROM item_ids;", schema));
+        }
+        finally
+        {
+            try { await RunSqlAsync($"DROP DATABASE {schema};"); }
+            finally { project.Delete(recursive: true); }
+        }
+    }
+
+    [TestMethod]
+    public async Task OnlyRebuildsForeignKeysWhoseDependenciesChange()
+    {
+        var schema = $"mydeploy_test_{Guid.NewGuid():N}_fkcols";
+        var project = Directory.CreateTempSubdirectory("mydeploy-fkcols-");
+        await RunSqlAsync($"CREATE DATABASE {schema};");
+        try
+        {
+            const string original = """
+                CREATE TABLE parents (id SMALLINT PRIMARY KEY);
+                CREATE TABLE items (id INT PRIMARY KEY, parent_id SMALLINT,
+                    CONSTRAINT fk_parent FOREIGN KEY (parent_id) REFERENCES parents (id));
+                """;
+            await RunSqlAsync(original + "\nINSERT INTO parents VALUES (7); INSERT INTO items VALUES (1, 7);", schema);
+            var path = Path.Combine(project.FullName, "schema.sql");
+            await File.WriteAllTextAsync(path, "CREATE TABLE parents (id INT PRIMARY KEY);");
+            var blocked = await PlanAsync(schema, project.FullName);
+            Assert.AreEqual(1, blocked.Code, blocked.Output + blocked.Error);
+            StringAssert.Contains(blocked.Error, "outside the project");
+            Assert.AreEqual("", blocked.Output);
+
+            await File.WriteAllTextAsync(path, original.Replace("SMALLINT", "INT", StringComparison.Ordinal));
+            var preview = await PlanAsync(schema, project.FullName);
+            Assert.AreEqual(0, preview.Code, preview.Output + preview.Error);
+            StringAssert.Contains(preview.Output, "DROP FOREIGN KEY `fk_parent`;");
+            var alter = preview.Output.IndexOf("MODIFY COLUMN", StringComparison.Ordinal);
+            Assert.IsTrue(preview.Output.IndexOf("DROP FOREIGN KEY", StringComparison.Ordinal) < alter);
+            Assert.IsTrue(alter < preview.Output.IndexOf("ADD CONSTRAINT", StringComparison.Ordinal));
+            var applied = await DeployAsync(schema, project.FullName);
+            Assert.AreEqual(0, applied.Code, applied.Output + applied.Error);
+            Assert.AreEqual("7", await RunSqlAsync("SELECT parent_id FROM items;", schema));
+            Assert.AreEqual("fk_parent", await RunSqlAsync("""
+                SELECT constraint_name FROM information_schema.referential_constraints WHERE constraint_schema = DATABASE();
+                """, schema));
         }
         finally
         {
@@ -308,6 +424,17 @@ public class SchemaGenerateTests
                 SELECT column_name FROM information_schema.statistics
                 WHERE table_schema = DATABASE() AND table_name = 'items' AND index_name = 'PRIMARY';
                 """, schema));
+
+            Assert.AreEqual("1", await RunSqlAsync("SELECT COUNT(*) FROM old_view;", schema));
+            Assert.AreEqual("1", await RunSqlAsync("CALL old_proc();", schema));
+            Assert.AreEqual("old_trigger", await RunSqlAsync("""
+                SELECT trigger_name FROM information_schema.triggers WHERE trigger_schema = DATABASE();
+                """, schema));
+            var exact = await DeployAsync(schema, project.FullName, "--remove-missing-objects");
+            Assert.AreEqual(0, exact.Code, exact.Output + exact.Error);
+            StringAssert.Contains(exact.Output, "DROP VIEW `old_view`;");
+            StringAssert.Contains(exact.Output, "DROP PROCEDURE `old_proc`;");
+            StringAssert.Contains(exact.Output, "DROP TRIGGER `old_trigger`;");
         }
         finally
         {
@@ -345,7 +472,7 @@ public class SchemaGenerateTests
             Assert.AreEqual("items\nobsolete\nparents", (await RunSqlAsync("SHOW TABLES;", schema)).Replace("\r\n", "\n"));
 
             await RunSqlAsync("DELETE FROM items;", schema);
-            var preview = await PlanAsync(schema, project.FullName);
+            var preview = await PlanAsync(schema, project.FullName, "--remove-missing-objects");
             Assert.AreEqual(0, preview.Code, preview.Output + preview.Error);
             StringAssert.Contains(preview.Output, "DROP TABLE `obsolete`;");
             StringAssert.Contains(preview.Output, "DROP COLUMN `old_value`");
@@ -353,7 +480,7 @@ public class SchemaGenerateTests
             Assert.IsFalse(preview.Output.Contains("LOCK TABLES", StringComparison.Ordinal));
             Assert.AreEqual("items\nobsolete\nparents", (await RunSqlAsync("SHOW TABLES;", schema)).Replace("\r\n", "\n"));
 
-            var applied = await DeployAsync(schema, project.FullName);
+            var applied = await DeployAsync(schema, project.FullName, "--remove-missing-objects");
             Assert.AreEqual(0, applied.Code, applied.Output + applied.Error);
             StringAssert.Contains(applied.Output, "LOCK TABLES `items` WRITE;");
             StringAssert.Contains(applied.Output, "DROP FOREIGN KEY `fk_items_parent`;");
@@ -386,9 +513,7 @@ public class SchemaGenerateTests
             await File.WriteAllTextAsync(Path.Combine(project.FullName, "schema.sql"), addPrimaryKey
                 ? "CREATE TABLE items (id INT NOT NULL, old_value INT, PRIMARY KEY (old_value));"
                 : "CREATE TABLE items (id INT PRIMARY KEY);");
-            var connectionString = MySqlConnectionOptions.Build(
-                new ConnectionArgs { Database = schema, Connection = LoginPath }, new MySqlCnfReader());
-            await using var writer = new MySqlConnection(connectionString);
+            await using var writer = new MySqlConnection(TestConnectionString(schema));
             await writer.OpenAsync();
             await using var transaction = await writer.BeginTransactionAsync();
             await using var insert = new MySqlCommand("INSERT INTO items VALUES (1, @value)", writer, transaction);
@@ -526,8 +651,7 @@ public class SchemaGenerateTests
         try
         {
             await File.WriteAllTextAsync(Path.Combine(project.FullName, "objects.sql"), "CREATE TABLE items (id INT PRIMARY KEY);");
-            var options = new MySqlConnectionStringBuilder(MySqlConnectionOptions.Build(
-                new ConnectionArgs { Database = schema, Connection = LoginPath }, new MySqlCnfReader()))
+            var options = new MySqlConnectionStringBuilder(TestConnectionString(schema))
             {
                 Pooling = false
             };
@@ -560,15 +684,15 @@ public class SchemaGenerateTests
 
     private static Task<(int Code, string Output, string Error)> DeployAsync(string database, string project, params string[] options) =>
         ReadProcessAsync("dotnet", [typeof(ConnectionArgs).Assembly.Location, "schema", "deploy",
-            "--project", project, "--database", database, "--login-path", LoginPath, .. options]);
+            "--project", project, "--database", database, .. ConnectionOptions, .. options]);
 
     private static Task<string> ExportAsync(string database, string project, bool groupObjects)
     {
-        var arguments = new List<string>
-        {
+        List<string> arguments =
+        [
             typeof(ConnectionArgs).Assembly.Location, "schema", "generate",
-            "--project", project, "--database", database, "--login-path", LoginPath
-        };
+            "--project", project, "--database", database, .. ConnectionOptions
+        ];
         if (groupObjects)
             arguments.Add("--group-objects");
         return RunAsync("dotnet", arguments);
@@ -576,15 +700,36 @@ public class SchemaGenerateTests
 
     private static Task<string> RunSqlAsync(string sql, string? database = null)
     {
-        var arguments = new List<string>
-        {
-            "--no-defaults", $"--login-path={LoginPath}", "--default-character-set=utf8mb4",
+        List<string> arguments =
+        [
+            "--no-defaults", "--default-character-set=utf8mb4",
             "--batch", "--skip-column-names", "--binary-mode", "--raw"
-        };
+        ];
         if (database != null)
             arguments.Add($"--database={database}");
-        return RunAsync(Mysql, arguments, sql + "\n");
+
+        if (Container == null)
+        {
+            arguments.Insert(1, $"--login-path={LoginPath}");
+            return RunAsync(Mysql, arguments, sql + "\n");
+        }
+        return RunAsync("docker", ["exec", "-i", "-e", $"MYSQL_PWD={MatrixVariable("PASSWORD")}", Container, Mysql,
+            .. arguments, "--user=root"], sql + "\n");
     }
+
+    private static string TestConnectionString(string database) =>
+        MySqlConnectionOptions.Build(Container == null
+            ? new ConnectionArgs { Database = database, Connection = LoginPath }
+            : new ConnectionArgs
+            {
+                Database = database, User = "root", Server = "127.0.0.1",
+                Port = int.Parse(MatrixVariable("PORT"), System.Globalization.CultureInfo.InvariantCulture),
+                Password = MatrixVariable("PASSWORD")
+            }, new MySqlCnfReader());
+
+    private static string MatrixVariable(string name) =>
+        Environment.GetEnvironmentVariable($"MYDEPLOY_TEST_{name}") ??
+        throw new InvalidOperationException($"The database matrix must supply MYDEPLOY_TEST_{name}.");
 
     private static async Task<string> RunAsync(string executable, IEnumerable<string> arguments, string? input = null)
     {

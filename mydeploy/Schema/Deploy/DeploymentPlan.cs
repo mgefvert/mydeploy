@@ -29,12 +29,13 @@ internal sealed class DeploymentPlan
     public IReadOnlyList<DeploymentStep> Steps => _steps;
     public IReadOnlyList<DeploymentCheck> Checks => _checks;
 
-    public static DeploymentPlan Build(DesiredSchema desired, DesiredSchema live)
+    public static DeploymentPlan Build(DesiredSchema desired, DesiredSchema live, bool removeMissingObjects = false)
     {
         var plan = new DeploymentPlan();
         var desiredTables = Ordered(desired, SchemaObjectType.Table);
         var liveTables = Ordered(live, SchemaObjectType.Table);
-        ValidateReferences(desired, desiredTables);
+        ValidateReferences(desired, live, desiredTables, removeMissingObjects);
+        ValidateRelationNames(desired, live, removeMissingObjects);
         var existingChanges = new Dictionary<ObjectKey, DeploymentStep>();
         foreach (var table in desiredTables)
         {
@@ -48,76 +49,45 @@ internal sealed class DeploymentPlan
             }
         }
 
-        bool TableChanges(string name) =>
-            desired.Find(SchemaObjectType.Table, name) == null ||
-            live.Find(SchemaObjectType.Table, name) == null ||
-            existingChanges.ContainsKey(desired.Key(SchemaObjectType.Table, name));
-
         var desiredViews = OrderViews(desired);
-        var liveViews = OrderViews(live);
-        var replaceViews = new HashSet<ObjectKey>();
-        foreach (var view in desiredViews)
-        {
-            var current = live.Find(view.Type, view.Name);
-            if (current == null || !Equivalent(view, current) || ViewRelations(desired, view).Any(name =>
-                    replaceViews.Contains(desired.Key(SchemaObjectType.View, name)) ||
-                    (desired.Find(SchemaObjectType.Table, name) != null || live.Find(SchemaObjectType.Table, name) != null) && TableChanges(name)))
-                replaceViews.Add(desired.Key(view.Type, view.Name));
-        }
-
-        var affectedLiveViews = new HashSet<ObjectKey>();
-        foreach (var view in liveViews)
-        {
-            if (desired.Find(view.Type, view.Name) == null || ViewRelations(live, view).Any(name =>
-                    affectedLiveViews.Contains(live.Key(SchemaObjectType.View, name)) ||
-                    live.Find(SchemaObjectType.Table, name) != null && TableChanges(name)))
-                affectedLiveViews.Add(live.Key(view.Type, view.Name));
-        }
-        foreach (var view in liveViews.Reverse())
-        {
-            if (desired.Find(view.Type, view.Name) == null)
+        if (removeMissingObjects)
+            foreach (var view in OrderViews(live).Reverse().Where(view => desired.Find(view.Type, view.Name) == null))
                 plan.Drop(view);
-            else if (affectedLiveViews.Contains(live.Key(view.Type, view.Name)))
-            {
-                plan.Drop(view);
-                replaceViews.Add(desired.Key(view.Type, view.Name));
-            }
-        }
 
-        var targetTriggerGroups = TriggerGroups(desired);
-        var liveTriggerGroups = TriggerGroups(live);
-        var changedTriggerGroups = liveTriggerGroups.Keys.Union(targetTriggerGroups.Keys).Where(group =>
-        {
-            var wanted = targetTriggerGroups.GetValueOrDefault(group, []);
-            var current = liveTriggerGroups.GetValueOrDefault(group, []);
-            return wanted.Length != current.Length || wanted.Length != 0 && TableChanges(wanted[0].TriggerTable!) ||
-                   !wanted.Zip(current).All(pair =>
-                       desired.Key(SchemaObjectType.Trigger, pair.First.Name) == desired.Key(SchemaObjectType.Trigger, pair.Second.Name) &&
-                       Equivalent(pair.First, pair.Second));
-        }).OrderBy(group => group.Table, StringComparer.Ordinal).ThenBy(group => group.Event, StringComparer.Ordinal).ToArray();
-
-        foreach (var group in changedTriggerGroups)
-        {
-            foreach (var trigger in liveTriggerGroups.GetValueOrDefault(group, []).Reverse())
-                plan.Drop(trigger);
-        }
+        var triggerChanges = PlanTriggers(desired, live, removeMissingObjects);
+        foreach (var trigger in triggerChanges.Drop)
+            plan.Drop(trigger);
 
         var droppedKeys = new HashSet<(ObjectKey Table, string Key)>();
         foreach (var table in liveTables)
         {
+            var wantedTable = desired.Find(table.Type, table.Name)?.Table;
             foreach (var key in Parts(table, TablePartKind.ForeignKey))
             {
-                var wanted = desired.Find(table.Type, table.Name)?.Table?.Find(key.Kind, key.Name);
-                if (TableChanges(table.Name) || TableChanges(key.ReferenceTable!) || wanted?.Signature != key.Signature)
+                var liveParent = live.Find(SchemaObjectType.Table, key.ReferenceTable!)?.Table;
+                var wantedParent = desired.Find(SchemaObjectType.Table, key.ReferenceTable!)?.Table;
+                var parentChanges = wantedParent == null ? removeMissingObjects :
+                    liveParent != null && KeyDependenciesChange(wantedParent, liveParent, key.ReferenceColumns!);
+                if (wantedTable == null && !removeMissingObjects)
                 {
-                    droppedKeys.Add((desired.Key(table.Type, table.Name), key.Name.ToUpperInvariant()));
-                    plan.Add($"ALTER TABLE {SqlSyntax.Quote(table.Name)} DROP FOREIGN KEY {SqlSyntax.Quote(key.Name)}", tableDdl: true);
+                    if (parentChanges)
+                        throw new InvalidOperationException(
+                            $"Foreign key '{table.Name}.{key.Name}' belongs to a table outside the project and depends on '{key.ReferenceTable}'. " +
+                            $"Include '{table.Name}' before changing the referenced columns or indexes.");
+                    continue;
                 }
+
+                if (wantedTable?.Find(key.Kind, key.Name)?.Signature == key.Signature && !parentChanges &&
+                    !KeyDependenciesChange(wantedTable, table.Table!, key.Columns!))
+                    continue;
+                droppedKeys.Add((desired.Key(table.Type, table.Name), key.Name.ToUpperInvariant()));
+                plan.Add($"ALTER TABLE {SqlSyntax.Quote(table.Name)} DROP FOREIGN KEY {SqlSyntax.Quote(key.Name)}", tableDdl: true);
             }
         }
 
-        foreach (var table in liveTables.Where(table => desired.Find(table.Type, table.Name) == null))
-            plan.Drop(table, "Drops a table and its data.");
+        if (removeMissingObjects)
+            foreach (var table in liveTables.Where(table => desired.Find(table.Type, table.Name) == null))
+                plan.Drop(table, "Drops a table and its data.");
 
         foreach (var table in desiredTables)
         {
@@ -135,7 +105,9 @@ internal sealed class DeploymentPlan
                 if (droppedKeys.Contains((desired.Key(table.Type, table.Name), key.Name.ToUpperInvariant())) ||
                     live.Find(table.Type, table.Name)?.Table?.Find(key.Kind, key.Name) == null)
                 {
-                    plan.CheckForeignKeyData(table, key, desired, live);
+                    var parent = desired.Find(SchemaObjectType.Table, key.ReferenceTable!) ??
+                        live.Find(SchemaObjectType.Table, key.ReferenceTable!)!;
+                    plan.CheckForeignKeyData(table, key, parent, live);
                     plan.Add($"ALTER TABLE {SqlSyntax.Quote(table.Name)} ADD {key.Sql}", tableDdl: true);
                 }
             }
@@ -143,8 +115,9 @@ internal sealed class DeploymentPlan
 
         foreach (var type in new[] { SchemaObjectType.Function, SchemaObjectType.Procedure })
         {
-            foreach (var routine in Ordered(live, type).Where(routine => desired.Find(type, routine.Name) == null))
-                plan.Drop(routine);
+            if (removeMissingObjects)
+                foreach (var routine in Ordered(live, type).Where(routine => desired.Find(type, routine.Name) == null))
+                    plan.Drop(routine);
             foreach (var routine in Ordered(desired, type))
             {
                 var current = live.Find(type, routine.Name);
@@ -156,15 +129,15 @@ internal sealed class DeploymentPlan
             }
         }
 
-        foreach (var view in desiredViews.Where(view => replaceViews.Contains(desired.Key(view.Type, view.Name))))
-            plan.Create(view, replaceView: live.Find(view.Type, view.Name) != null &&
-                                           !affectedLiveViews.Contains(live.Key(view.Type, view.Name)));
-
-        foreach (var group in changedTriggerGroups)
+        foreach (var view in desiredViews)
         {
-            foreach (var trigger in targetTriggerGroups.GetValueOrDefault(group, []))
-                plan.Create(trigger);
+            var current = live.Find(view.Type, view.Name);
+            if (current == null || !Equivalent(view, current))
+                plan.Create(view, replaceView: current != null);
         }
+
+        foreach (var (trigger, orderClause) in triggerChanges.Create)
+            plan.Create(trigger, orderClause: orderClause);
         return plan;
     }
 
@@ -281,9 +254,8 @@ internal sealed class DeploymentPlan
         }
     }
 
-    private void CheckForeignKeyData(SchemaDeclaration child, TablePart key, DesiredSchema desired, DesiredSchema live)
+    private void CheckForeignKeyData(SchemaDeclaration child, TablePart key, SchemaDeclaration parent, DesiredSchema live)
     {
-        var parent = desired.Find(SchemaObjectType.Table, key.ReferenceTable!)!;
         var sourceChild = live.Find(child.Type, child.Name);
         var sourceParent = live.Find(parent.Type, parent.Name);
         if (sourceChild == null || sourceParent == null ||
@@ -335,9 +307,38 @@ internal sealed class DeploymentPlan
                newScale >= oldScale && newPrecision - newScale >= oldPrecision - oldScale;
     }
 
-    private static void ValidateReferences(DesiredSchema desired, SchemaDeclaration[] tables)
+    private static bool KeyDependenciesChange(TableDeclaration wanted, TableDeclaration live, string[] columns)
+    {
+        var changesDefaults = TableOptionChanges(wanted, live, "CHARSET") || TableOptionChanges(wanted, live, "COLLATE");
+        foreach (var name in columns)
+        {
+            var before = live.Find(TablePartKind.Column, name)!;
+            var after = wanted.Find(TablePartKind.Column, name);
+            if (after == null || before.ValueSignature != after.ValueSignature || before.IsNullable != after.IsNullable ||
+                changesDefaults && before.Signature != after.Signature)
+                return true;
+        }
+        return TableOptionChanges(wanted, live, "ENGINE") ||
+               !live.Parts.Where(index => SupportsColumns(index, columns))
+                   .Any(index => wanted.Find(index.Kind, index.Name)?.Signature == index.Signature);
+    }
+
+    private static bool TableOptionChanges(TableDeclaration wanted, TableDeclaration live, string option) =>
+        wanted.Options.TryGetValue(option, out var value) &&
+        !value.Equals(live.Options.GetValueOrDefault(option), StringComparison.OrdinalIgnoreCase);
+
+    private static bool SupportsColumns(TablePart index, string[] columns) =>
+        index.Kind is TablePartKind.PrimaryKey or TablePartKind.Index &&
+        index.Columns!.Take(columns.Length).SequenceEqual(columns, StringComparer.OrdinalIgnoreCase);
+
+    private static void ValidateReferences(DesiredSchema desired, DesiredSchema live, SchemaDeclaration[] tables, bool removeMissingObjects)
     {
         var namedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (!removeMissingObjects)
+        {
+            foreach (var table in Ordered(live, SchemaObjectType.Table).Where(table => desired.Find(table.Type, table.Name) == null))
+                namedKeys.UnionWith(Parts(table, TablePartKind.ForeignKey).Select(key => key.Name));
+        }
         foreach (var table in tables)
         {
             foreach (var part in table.Table!.Parts.Where(part => part.Columns != null))
@@ -349,15 +350,35 @@ internal sealed class DeploymentPlan
                     continue;
                 if (!namedKeys.Add(part.Name))
                     throw part.Statement.Error($"Duplicate foreign key name '{part.Name}' in the database.");
-                var parent = desired.Find(SchemaObjectType.Table, part.ReferenceTable!)?.Table ??
+                var parent = (desired.Find(SchemaObjectType.Table, part.ReferenceTable!) ??
+                             (removeMissingObjects ? null : live.Find(SchemaObjectType.Table, part.ReferenceTable!)))?.Table ??
                              throw part.Statement.Error($"Referenced table '{part.ReferenceTable}' is undeclared.");
                 foreach (var name in part.ReferenceColumns!)
                     if (parent.Find(TablePartKind.Column, name) == null)
                         throw part.Statement.Error($"Referenced table '{part.ReferenceTable}' has no column '{name}'.");
-                if (!parent.Parts.Any(index => index.Kind is TablePartKind.PrimaryKey or TablePartKind.Index &&
-                        index.Columns!.Take(part.ReferenceColumns!.Length)
-                            .SequenceEqual(part.ReferenceColumns!, StringComparer.OrdinalIgnoreCase)))
+                if (!parent.Parts.Any(index => SupportsColumns(index, part.ReferenceColumns!)))
                     throw part.Statement.Error($"Referenced columns of '{part.ReferenceTable}' need a supporting index.");
+            }
+        }
+    }
+
+    private static void ValidateRelationNames(DesiredSchema desired, DesiredSchema live, bool removeMissingObjects)
+    {
+        foreach (var relation in desired.Objects.Where(item => item.Type is SchemaObjectType.Table or SchemaObjectType.View))
+        {
+            if (!removeMissingObjects)
+            {
+                var other = relation.Type == SchemaObjectType.Table ? SchemaObjectType.View : SchemaObjectType.Table;
+                if (live.Find(other, relation.Name) != null)
+                    throw relation.Statement.Error($"A server {other} named '{relation.Name}' is outside the project. " +
+                                                   "Use --remove-missing-objects to replace it.");
+            }
+            else if (relation.Type == SchemaObjectType.View)
+            {
+                foreach (var name in ViewRelations(desired, relation))
+                    if (desired.Find(SchemaObjectType.Table, name) == null && desired.Find(SchemaObjectType.View, name) == null &&
+                        (live.Find(SchemaObjectType.Table, name) != null || live.Find(SchemaObjectType.View, name) != null))
+                        throw relation.Statement.Error($"The view depends on '{name}', which --remove-missing-objects would remove.");
             }
         }
     }
@@ -372,9 +393,9 @@ internal sealed class DeploymentPlan
             EmptyTableGuard = declaration.Type == SchemaObjectType.Table && risk != null ? declaration.Name : null
         });
 
-    private void Create(SchemaDeclaration declaration, bool replaceView = false)
+    private void Create(SchemaDeclaration declaration, bool replaceView = false, string? orderClause = null)
     {
-        var sql = declaration.CreateSql;
+        var sql = orderClause == null ? declaration.CreateSql : declaration.CreateOrderedTriggerSql(orderClause);
         if (replaceView)
             sql = "CREATE OR REPLACE " + sql[7..];
         _steps.Add(new DeploymentStep(sql)
@@ -538,39 +559,95 @@ internal sealed class DeploymentPlan
         return names;
     }
 
-    private static Dictionary<(string Table, string Event), SchemaDeclaration[]> TriggerGroups(DesiredSchema schema)
+    private static (List<SchemaDeclaration> Drop, List<(SchemaDeclaration Trigger, string? OrderClause)> Create)
+        PlanTriggers(DesiredSchema desired, DesiredSchema live, bool removeMissingObjects)
+    {
+        var currentGroups = TriggerGroups(live);
+        var wantedGroups = TriggerGroups(desired, removeMissingObjects ? null : live);
+        var drop = new List<SchemaDeclaration>();
+        var create = new List<(SchemaDeclaration Trigger, string? OrderClause)>();
+        ObjectKey Key(SchemaDeclaration trigger) => desired.Key(trigger.Type, trigger.Name);
+
+        foreach (var group in currentGroups.Keys.Union(wantedGroups.Keys)
+                     .OrderBy(key => key.Table, StringComparer.Ordinal).ThenBy(key => key.Event, StringComparer.Ordinal))
+        {
+            var current = currentGroups.GetValueOrDefault(group, []);
+            var wanted = wantedGroups.GetValueOrDefault(group, []);
+            var existing = current.ToDictionary(Key);
+            var retained = wanted.Where(trigger => existing.TryGetValue(Key(trigger), out var before) && Equivalent(trigger, before))
+                .Select(Key).ToHashSet();
+            if (!current.Select(Key).Where(retained.Contains).SequenceEqual(wanted.Select(Key).Where(retained.Contains)))
+            {
+                // Reorder declared triggers around the ones owned outside the project.
+                retained.RemoveWhere(key => desired.Objects.Any(trigger => trigger.Type == SchemaObjectType.Trigger && Key(trigger) == key));
+            }
+
+            drop.AddRange(current.Reverse().Where(trigger => !retained.Contains(Key(trigger))));
+            var firstRetained = wanted.FirstOrDefault(trigger => retained.Contains(Key(trigger)));
+            for (var i = 0; i < wanted.Length; i++)
+            {
+                var trigger = wanted[i];
+                if (retained.Contains(Key(trigger)))
+                    continue;
+                var order = i > 0 ? $"FOLLOWS {SqlSyntax.Quote(wanted[i - 1].Name)}" :
+                    firstRetained != null ? $"PRECEDES {SqlSyntax.Quote(firstRetained.Name)}" : null;
+                create.Add((trigger, order));
+            }
+        }
+        return (drop, create);
+    }
+
+    private static Dictionary<(string Table, string Event), SchemaDeclaration[]> TriggerGroups(DesiredSchema schema,
+        DesiredSchema? preserved = null)
     {
         var result = new Dictionary<(string Table, string Event), SchemaDeclaration[]>();
-        foreach (var group in Ordered(schema, SchemaObjectType.Trigger)
+        var local = Ordered(schema, SchemaObjectType.Trigger);
+        var unmanaged = preserved == null ? [] : Ordered(preserved, SchemaObjectType.Trigger)
+            .Where(trigger => schema.Find(trigger.Type, trigger.Name) == null).ToArray();
+        var unmanagedSet = unmanaged.ToHashSet();
+        foreach (var group in local.Concat(unmanaged)
                      .GroupBy(trigger => (schema.Key(SchemaObjectType.Table, trigger.TriggerTable!).Name, trigger.TriggerEvent!)))
         {
-            var triggers = group.OrderBy(trigger => trigger.Statement.TriggerOrder ?? int.MaxValue)
+            var triggers = group.OrderBy(trigger => preserved == null ? trigger.Statement.TriggerOrder ?? int.MaxValue :
+                    preserved.Find(trigger.Type, trigger.Name)?.Statement.TriggerOrder ?? int.MaxValue)
                 .ThenBy(trigger => trigger.Statement.Source, StringComparer.Ordinal)
                 .ThenBy(trigger => trigger.Statement.Line)
                 .ToArray();
-            if (schema.Find(SchemaObjectType.Table, triggers[0].TriggerTable!) == null)
+            if (schema.Find(SchemaObjectType.Table, triggers[0].TriggerTable!) == null &&
+                preserved?.Find(SchemaObjectType.Table, triggers[0].TriggerTable!) == null)
                 throw triggers[0].Statement.Error($"Trigger table '{triggers[0].TriggerTable}' is undeclared.");
             var prerequisites = triggers.ToDictionary(trigger => trigger, _ => new List<SchemaDeclaration>());
-            SchemaDeclaration? previous = null;
+            var names = triggers.ToDictionary(trigger => schema.Key(trigger.Type, trigger.Name));
+            SchemaDeclaration? previousUnmanaged = null;
             foreach (var trigger in triggers)
             {
-                if (trigger.Statement.TriggerOrder != null)
+                if (unmanagedSet.Contains(trigger))
                 {
-                    if (previous?.Statement.TriggerOrder == trigger.Statement.TriggerOrder)
-                        throw trigger.Statement.Error($"Duplicate trigger action order {trigger.Statement.TriggerOrder}.");
-                    if (previous != null)
-                        prerequisites[trigger].Add(previous);
-                    previous = trigger;
+                    if (previousUnmanaged != null)
+                        prerequisites[trigger].Add(previousUnmanaged);
+                    previousUnmanaged = trigger;
+                    continue;
                 }
                 if (trigger.RelativeTrigger == null)
                     continue;
-                var anchor = schema.Find(SchemaObjectType.Trigger, trigger.RelativeTrigger);
-                if (anchor == null || !prerequisites.ContainsKey(anchor))
+                if (!names.TryGetValue(schema.Key(SchemaObjectType.Trigger, trigger.RelativeTrigger), out var anchor))
                     throw trigger.Statement.Error($"Trigger '{trigger.RelativeTrigger}' must be declared for the same table, timing, and event.");
                 if (trigger.PrecedesTrigger)
                     prerequisites[anchor].Add(trigger);
                 else
                     prerequisites[trigger].Add(anchor);
+            }
+            SchemaDeclaration? previous = null;
+            foreach (var trigger in triggers.Where(trigger => !unmanagedSet.Contains(trigger) && trigger.Statement.TriggerOrder != null)
+                         .OrderBy(trigger => trigger.Statement.TriggerOrder))
+            {
+                if (previous != null)
+                {
+                    if (previous.Statement.TriggerOrder == trigger.Statement.TriggerOrder)
+                        throw trigger.Statement.Error($"Duplicate trigger action order {trigger.Statement.TriggerOrder}.");
+                    prerequisites[trigger].Add(previous);
+                }
+                previous = trigger;
             }
             result.Add(group.Key, DependencyOrder(triggers, trigger => prerequisites[trigger]));
         }
