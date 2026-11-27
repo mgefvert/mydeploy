@@ -1,82 +1,181 @@
 # mydeploy
 
-mydeploy exports MySQL schema objects to source-controlled SQL files. MySQL 8.0 is the recommended baseline.
-MySQL 8.4, 9.7, and later releases are optional targets.
+mydeploy is a schema deployment tool for MySQL and MariaDB. Export a database into readable SQL files,
+keep those files in Git, and deploy changes to another database. The tool compares the project with the
+target schema and plans the DDL needed to bring the declared objects into sync.
 
-## Deploy a schema
+It handles tables, indexes, primary and foreign keys, check constraints, views, stored procedures,
+stored functions, and triggers. The project contains schema definitions. Row data, data backfills, grants,
+and scheduled events are outside its scope.
 
-```sh
-dotnet run --project mydeploy -- schema deploy --project ./schema --login-path dev --database example --dry-run
-```
+## Getting started
 
-The project may contain flat, grouped, or nested SQL files, with multiple objects per file. The planner reads 
-object names and types from SQL. Use `CREATE` declarations, `CREATE INDEX`, and `ALTER TABLE … ADD` against 
-declared tables. Use `DELIMITER` for stored programs with compound bodies. Empty projects, duplicate 
-declarations, and unsupported statements produce diagnostics.
-
-The preview writes migration SQL to standard output and sends its summary and risk diagnostics to standard 
-error. Use `-q` or `--quiet` to suppress SQL. Destructive plans return exit code `2` unless `--violent` is 
-provided. Every preview is read-only, including with `--violent`.
-
-Omit `--dry-run` to apply the plan. The command prints each migration statement before it runs unless
-`--quiet` is set. If any step requires `--violent`, the entire plan is held until you supply the flag.
-
-By default, deploy keeps server tables, views, routines, and triggers that have no declaration in the project.
-Use `--remove-missing-objects` to remove those objects and make the schema match the project. Dropping a
-populated table still requires `--violent`. Columns, indexes, and constraints inside a declared table are
-reconciled in either mode. A declared foreign key can reference a retained server table.
-
-Deploy requires `--violent` for changes that can lose or convert existing values on populated tables. Changes
-to keys, indexes, constraints, column comments and defaults, and lossless type widening can run without it.
-Making a column `NOT NULL` or adding it to a primary key requires all existing values in that column to be
-non-null, even if a default is declared.
-
-Deploy checks existing rows for common constraint violations before applying changes. In cases that rely on
-table emptiness or the absence of `NULL` values, it takes a MySQL write lock and checks again before altering the
-table. These checks require `SELECT` and `LOCK TABLES` privileges. Resolve incompatible data separately, then
-retry the deployment. MySQL validates each statement as it runs.
-
-MySQL commits many DDL statements individually. If a deployment stops midway, the command reports how
-many statements completed. The next run builds its plan from the live schema. A successful run verifies
-that the declared objects match the project. The planner compares stored-program text and creation settings,
-so semantically equivalent complex queries can still appear as replacements.
-
-## Local testing
-
-Use the .NET 10 SDK, a local MySQL server, and the MySQL command-line client. The integration test expects 
-a `root.local` login path with permission to create and drop scratch databases and create the objects in the 
-test fixture.
-
-If the login path needs to be configured, run this command and enter the password when prompted.
+Packages from [GitHub Releases](https://github.com/mgefvert/mydeploy/releases) are portable ZIP files
+that require the [.NET 10 runtime](https://dotnet.microsoft.com/download/dotnet/10.0). Extract the ZIP,
+open a terminal in the extracted directory, and run:
 
 ```sh
-mysql_config_editor set --login-path=root.local --host=localhost --user=root --password
+dotnet mydeploy.dll help
 ```
 
-Run `dotnet test` from the repository root. The integration test uses `mysql` on your `PATH`, or the full 
-executable path in `MYSQL_CLIENT` if set. It creates and removes uniquely named `mydeploy_test_*` databases 
-and writes its exports to a temporary directory.
+To build from source, initialize the DotNetCommons submodule and use the .NET 10 SDK:
 
-To run the database-free tests alone, use `dotnet test --filter "TestCategory!=MySql"`.
+```sh
+git clone --recurse-submodules https://github.com/mgefvert/mydeploy.git
+cd mydeploy
+dotnet build -c Release
+dotnet run --project mydeploy -- help
+```
 
-### Docker database matrix
+For the examples below, set up a login path named `dev` with MySQL's `mysql_config_editor`. The command
+prompts for the password.
 
-From PowerShell, run the same suite against MySQL 8.0, 8.4, 9.7, and `latest`, and MariaDB 10.11, 11.4, and 11.8.
+```sh
+mysql_config_editor set --login-path=dev --host=localhost --user=mydeploy_user --password
+```
+
+## Commands
+
+### `schema generate`
+
+Export an existing schema to a project directory.
+
+```sh
+dotnet mydeploy.dll schema generate --project ./schema --database app_dev --login-path dev --group-objects
+```
+
+The default layout uses type-prefixed filenames such as `table.orders.sql` and `view.open_orders.sql`.
+With `--group-objects` (`-g`), the export uses directories such as `tables/orders.sql`,
+`views/open_orders.sql`, `procedures/`, `functions/`, and `triggers/`. Indexes and table constraints go
+in the table's file.
+
+Generation overwrites changed files at their expected paths, skips identical files, and reports other
+SQL files for review. Use Git to review the changes, especially when an object was removed or renamed.
+An export keeps a column's `AUTO_INCREMENT` attribute and omits the live table counter, so inserts
+alone do not change the schema files.
+
+### `schema deploy`
+
+Preview the changes the project would make to an existing target database:
+
+```sh
+dotnet mydeploy.dll schema deploy --project ./schema --database app_staging --login-path dev --dry-run
+```
+
+Apply the plan by omitting `--dry-run`:
+
+```sh
+dotnet mydeploy.dll schema deploy --project ./schema --database app_staging --login-path dev
+```
+
+Deploy reads `.sql` files recursively. Flat files, grouped files, and files with multiple declarations
+can be mixed. Deploy identifies objects by their SQL declarations. Use `CREATE` definitions,
+`CREATE INDEX`, or `ALTER TABLE … ADD` against a declared table. Use `DELIMITER` for compound stored
+procedure, function, and trigger bodies. Malformed or duplicate declarations produce diagnostics with
+their file and line.
+
+| Option | Behavior |
+| --- | --- |
+| `--dry-run` | Print the plan to standard output and send summaries and risk messages to standard error. The preview is read-only. |
+| `--quiet`, `-q` | Suppress migration SQL. Summaries and errors remain visible. |
+| `--remove-missing-objects` | Remove server tables, views, routines, and triggers absent from the project. By default, those objects are kept. Columns, indexes, and constraints within a declared table are reconciled in either mode. |
+| `--violent` | Allow plans that can discard or convert existing values, such as dropping a populated table or narrowing a populated column. Without this option, a destructive plan exits with code `2` before applying any step. |
+
+Without `--quiet`, deploy prints each migration statement before it runs. It checks for common data
+conflicts such as duplicates, orphaned foreign keys, and `NULL` values in a proposed `NOT NULL` column
+or primary key. Resolve incompatible rows separately and retry. A default does not backfill existing
+`NULL` values. When deploy relies on table emptiness or the absence of `NULL` values for safety,
+it takes a write lock and checks again before the change.
+
+### Connection options
+
+Both commands take an existing database and a local project directory.
+
+| Option | Meaning |
+| --- | --- |
+| `--project`, `-p` | Project directory to read or write. |
+| `--database`, `-d` | Source database for generate or target database for deploy. |
+| `--login-path`, `-c` | Named entry in `.mylogin.cnf`. The default location is `%APPDATA%\MySQL\.mylogin.cnf` on Windows and `~/.mylogin.cnf` on Linux. |
+| `--server`, `-s` | Server hostname or IP address. Defaults to the login path's host or `localhost`. |
+| `--port` | TCP port. Defaults to `3306`. |
+| `--user`, `-u` | MySQL user. Required when a login path does not supply one. |
+| `--password` | MySQL password. Prefer a login path so passwords stay out of shell history and command arguments. |
+
+Explicit server, user, and password settings override the corresponding login-path values. For command
+help, run `dotnet mydeploy.dll help schema generate` or `dotnet mydeploy.dll help schema deploy`.
+
+## Compatibility and operational notes
+
+- **Database versions.** MySQL 8.0 is the recommended baseline. The integration matrix has passed on
+  MySQL 8.0.46, 8.4.13, 9.7.4, and 26.10.0, and on MariaDB 10.11.19, 11.4.13, and 11.8.9. It also
+  passed on MySQL 8.0 with `utf8mb4_unicode_ci` as the server default. These checks cover the repository's
+  fixtures. Review engine-specific SQL and collation names before deploying across database families.
+- **Operating systems.** The full integration matrix passed with the CLI on Windows and the database
+  servers in Linux containers. A Linux x64 smoke test with MySQL 8.0 passed schema export, dry-run,
+  deployment, and a second dry-run that found no changes. The Linux test used direct connection
+  options. The full Linux matrix and Linux login-path lookup still need verification.
+- **Schema visibility.** Run with an account that can see every object the project manages. View,
+  trigger, and routine definitions require the appropriate privileges. Deploy also needs DDL
+  permissions and may need `SELECT` and `LOCK TABLES` for data checks. The matrix uses disposable
+  administrative accounts. Test the privileges of your application’s deployment account separately.
+- **Deployment recovery.** MySQL and MariaDB can commit DDL statement by statement. A failure can
+  leave part of a plan applied. Deploy reports how many steps completed, and a retry builds a new
+  plan from the actual schema. Take backups and use a staging rehearsal before changing production.
+  A foreign key may be temporarily removed and rebuilt when its participating columns or supporting
+  indexes change. Plan a maintenance window for changes that can interrupt live traffic.
+- **SQL comparison.** The planner compares declarations and server metadata. Semantically equivalent
+  complex views and stored programs can still appear as replacements. Check the preview, particularly
+  for generated expressions, vendor-specific features, and dependencies outside the target schema.
+
+## Testing
+
+Run `dotnet test` with the .NET 10 SDK. The integration tests use the `root.local` login path and
+require permission to create and drop temporary test databases. The SQL client is `mysql` on your
+`PATH`, or the executable named by `MYSQL_CLIENT`. To run the database-free tests alone:
+
+```sh
+dotnet test --filter "TestCategory!=MySql"
+```
+
+With Docker running in Linux container mode, use PowerShell to run the database matrix. It starts a
+disposable server on a random loopback port for each image, runs the suite, and cleans up afterward.
 
 ```powershell
 ./scripts/test-database-matrix.ps1
-./scripts/test-database-matrix.ps1 -Images 'mysql:8.0', 'mariadb:11.8'
 ./scripts/test-database-matrix.ps1 -Images 'mysql:8.0' -ServerArguments '--collation-server=utf8mb4_unicode_ci'
 ```
 
-On Windows, you can launch the runner with a process-only execution policy if script execution is restricted.
+## Releases
+
+Build the portable ZIP and its SHA-256 checksum locally. The files go under `mydeploy/obj/release/<tag>/`.
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/test-database-matrix.ps1
+./scripts/new-github-release.ps1 -Tag v0.1.0
 ```
 
-The runner uses a Linux container on a random loopback port for each image. It reports the server version and result,
-removes the container and its anonymous data volume, and exits nonzero if any target fails. Docker runs the SQL client
-inside each container. The matrix uses disposable credentials and leaves the local `root.local` setup in place.
-The servers use their image defaults, and MariaDB runs serve as compatibility checks. Use `--port` when
-connecting mydeploy to a server on a nondefault TCP port.
+To create a GitHub release draft, install the [GitHub CLI](https://cli.github.com/) and sign in with
+`gh auth login`. Commit the release changes, create and push the tag, and run the script from a clean
+checkout of that tagged commit.
+
+```powershell
+git tag -a v0.1.0 -m "mydeploy v0.1.0"
+git push origin v0.1.0
+./scripts/new-github-release.ps1 -Tag v0.1.0 -CreateDraft
+```
+
+The draft includes generated notes, the ZIP, and its checksum. Review it on GitHub before publishing.
+Use `-Repository owner/repo` to select a different repository.
+
+## Bugs and contributions
+
+[Open an issue](https://github.com/mgefvert/mydeploy/issues/new) for a bug or feature request. For bugs,
+include your OS, mydeploy version or commit, database version, the command you ran, and the expected
+and actual results. A small SQL fixture and the relevant dry-run output help reproduce planner issues.
+Remove credentials and private data from anything you post.
+
+[Pull requests](https://github.com/mgefvert/mydeploy/pulls) are welcome. Include a focused regression
+test for behavior changes and note which database versions you tested.
+
+## License
+
+[GNU General Public License, version 3](LICENSE).
