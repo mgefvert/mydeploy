@@ -507,6 +507,63 @@ public class SchemaGenerateTests
     }
 
     [TestMethod]
+    public async Task RenamesIndexesInPlace()
+    {
+        var schema = $"mydeploy_test_{Guid.NewGuid():N}_rename";
+        var project = Directory.CreateTempSubdirectory("mydeploy-rename-");
+        await RunSqlAsync($"CREATE DATABASE {schema};");
+        try
+        {
+            await RunSqlAsync("""
+                CREATE TABLE parents (id INT PRIMARY KEY);
+                INSERT INTO parents VALUES (1);
+                CREATE TABLE items (
+                    id INT PRIMARY KEY, parent_id INT, code INT, a INT, b INT, x INT, y INT,
+                    UNIQUE KEY ux_code_old (code), KEY idx_ab_old (a, b), KEY idx_parent_old (parent_id),
+                    KEY idx_x (x), KEY idx_y (y),
+                    CONSTRAINT fk_items_parent FOREIGN KEY (parent_id) REFERENCES parents (id)
+                );
+                INSERT INTO items VALUES (1, 1, 10, 1, 2, 3, 4);
+                """, schema);
+            // Renamed indexes keep their definitions. idx_x and idx_y swap columns, so they are rebuilt instead.
+            await File.WriteAllTextAsync(Path.Combine(project.FullName, "schema.sql"), """
+                CREATE TABLE parents (id INT PRIMARY KEY);
+                CREATE TABLE items (
+                    id INT PRIMARY KEY, parent_id INT, code BIGINT, a INT, b INT, x INT, y INT,
+                    UNIQUE KEY ux_code (code), KEY idx_ab (a, b), KEY idx_parent (parent_id),
+                    KEY idx_x (y), KEY idx_y (x),
+                    CONSTRAINT fk_items_parent FOREIGN KEY (parent_id) REFERENCES parents (id)
+                );
+                """);
+
+            var preview = await PlanAsync(schema, project.FullName);
+            Assert.AreEqual(0, preview.Code, preview.Output + preview.Error);
+            StringAssert.Contains(preview.Output, "RENAME INDEX `ux_code_old` TO `ux_code`");
+            StringAssert.Contains(preview.Output, "RENAME INDEX `idx_ab_old` TO `idx_ab`");
+            StringAssert.Contains(preview.Output, "RENAME INDEX `idx_parent_old` TO `idx_parent`");
+            StringAssert.Contains(preview.Output, "DROP INDEX `idx_x`");
+            Assert.IsFalse(preview.Output.Contains("DROP INDEX `ux_code_old`", StringComparison.Ordinal));
+            Assert.IsFalse(preview.Output.Contains("DROP FOREIGN KEY", StringComparison.Ordinal));
+            Assert.IsFalse(preview.Output.Contains("ADD UNIQUE KEY `ux_code`", StringComparison.Ordinal));
+            Assert.IsFalse(preview.Output.Contains("ADD KEY `idx_ab`", StringComparison.Ordinal));
+
+            var applied = await DeployAsync(schema, project.FullName);
+            Assert.AreEqual(0, applied.Code, applied.Output + applied.Error);
+            StringAssert.Contains(applied.Error, "Verified the target schema.");
+            var indexes = (await RunSqlAsync("""
+                SELECT DISTINCT index_name FROM information_schema.statistics
+                WHERE table_schema = DATABASE() AND table_name = 'items';
+                """, schema)).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            CollectionAssert.AreEquivalent(new[] { "PRIMARY", "idx_ab", "idx_parent", "idx_x", "idx_y", "ux_code" }, indexes);
+        }
+        finally
+        {
+            try { await RunSqlAsync($"DROP DATABASE {schema};"); }
+            finally { project.Delete(recursive: true); }
+        }
+    }
+
+    [TestMethod]
     public async Task EmptyTablesAllowNarrowingAndDropsWithoutViolent()
     {
         var schema = $"mydeploy_test_{Guid.NewGuid():N}_empty";

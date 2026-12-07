@@ -152,6 +152,7 @@ internal sealed class DeploymentPlan
         var liveTable = current.Table!;
         var encodingDefaultsChange = EncodingDefaultsChange(desiredTable, liveTable);
         var modifiesExistingColumns = false;
+        var renames = IndexRenames(desiredTable, liveTable);
 
         foreach (var part in current.Table!.Parts.Where(part => part.Kind != TablePartKind.ForeignKey))
         {
@@ -159,6 +160,11 @@ internal sealed class DeploymentPlan
             if (replacement != null && (part.Kind == TablePartKind.Column || part.Signature == replacement.Signature))
                 continue;
             var name = SqlSyntax.Quote(part.Name);
+            if (renames.TryGetValue(part, out var renamed))
+            {
+                planned.Add($"RENAME INDEX {name} TO {SqlSyntax.Quote(renamed.Name)}");
+                continue;
+            }
             planned.Add(part.Kind switch
             {
                 TablePartKind.Column => $"DROP COLUMN {name}",
@@ -202,7 +208,7 @@ internal sealed class DeploymentPlan
 
         foreach (var part in desiredTable.Parts.Where(part => part.Kind is not (TablePartKind.Column or TablePartKind.ForeignKey)))
         {
-            if (liveTable.Find(part.Kind, part.Name)?.Signature != part.Signature)
+            if (liveTable.Find(part.Kind, part.Name)?.Signature != part.Signature && !renames.ContainsValue(part))
                 planned.Add("ADD " + part.Sql);
         }
 
@@ -238,12 +244,32 @@ internal sealed class DeploymentPlan
         };
     }
 
+    /// <summary>
+    /// Pairs live indexes whose names are gone from the desired table with new desired indexes of the same definition,
+    /// so that a renamed index is planned as RENAME INDEX instead of being dropped and rebuilt.
+    /// </summary>
+    private static Dictionary<TablePart, TablePart> IndexRenames(TableDeclaration wanted, TableDeclaration live)
+    {
+        var added = wanted.Parts.Where(part => part.Kind == TablePartKind.Index && live.Find(part.Kind, part.Name) == null).ToList();
+        var renames = new Dictionary<TablePart, TablePart>();
+        foreach (var part in live.Parts.Where(part => part.Kind == TablePartKind.Index && wanted.Find(part.Kind, part.Name) == null))
+        {
+            var target = added.FirstOrDefault(candidate => candidate.Signature == part.Signature);
+            if (target == null)
+                continue;
+            renames.Add(part, target);
+            added.Remove(target);
+        }
+        return renames;
+    }
+
     private void CheckTableData(SchemaDeclaration wanted, SchemaDeclaration current)
     {
         var table = SqlSyntax.Quote(current.Name);
+        var renamed = IndexRenames(wanted.Table!, current.Table!).Values;
         foreach (var key in wanted.Table!.Parts.Where(part => part.Unique && part.SimpleKey))
         {
-            if (key.Signature == current.Table!.Find(key.Kind, key.Name)?.Signature ||
+            if (key.Signature == current.Table!.Find(key.Kind, key.Name)?.Signature || renamed.Contains(key) ||
                 !UnchangedValueColumns(key.Columns!, wanted.Table, current.Table))
                 continue;
             var columns = key.Columns!.Select(SqlSyntax.Quote).ToArray();
@@ -322,9 +348,10 @@ internal sealed class DeploymentPlan
                 changesDefaults && before.Signature != after.Signature)
                 return true;
         }
+        var renames = IndexRenames(wanted, live);
         return TableOptionChanges(wanted, live, "ENGINE") ||
                !live.Parts.Where(index => SupportsColumns(index, columns))
-                   .Any(index => wanted.Find(index.Kind, index.Name)?.Signature == index.Signature);
+                   .Any(index => wanted.Find(index.Kind, index.Name)?.Signature == index.Signature || renames.ContainsKey(index));
     }
 
     private static bool EncodingDefaultsChange(TableDeclaration wanted, TableDeclaration live) =>
