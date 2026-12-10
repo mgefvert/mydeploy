@@ -44,7 +44,8 @@ internal sealed class DeployScript
     public static DeployScript Parse(string text, string name) =>
         new(name, new SqlScript(text, name, passThrough: true).Read().ToList());
 
-    public async Task RunAsync(string connectionString, string defaultMode, bool quiet, CancellationToken ct)
+    /// Runs the script. A null defaultMode starts from the server's session default.
+    public async Task RunAsync(string connectionString, string? defaultMode, bool quiet, CancellationToken ct)
     {
         var options = new MySqlConnectionStringBuilder(connectionString)
         {
@@ -54,6 +55,11 @@ internal sealed class DeployScript
         };
         await using var connection = new MySqlConnection(options.ConnectionString);
         await connection.OpenAsync(ct);
+        if (defaultMode == null)
+        {
+            await using var read = new MySqlCommand("SELECT @@SESSION.sql_mode", connection);
+            defaultMode = Convert.ToString(await read.ExecuteScalarAsync(ct)) ?? "";
+        }
 
         // Start from the deploy session's mode without the quoting modes. The lexer splits statements the same way.
         await using (var setup = new MySqlCommand(

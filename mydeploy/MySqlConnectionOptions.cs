@@ -12,19 +12,7 @@ internal static class MySqlConnectionOptions
         if (args.Port is < 1 or > 65535)
             throw new ArgumentException("Specify a MySQL port between 1 and 65535.");
 
-        MySqlCnfReader.Parameters? login = null;
-        if (args.Connection != null)
-        {
-            var file = Environment.GetEnvironmentVariable("MYSQL_TEST_LOGIN_FILE");
-            if (string.IsNullOrEmpty(file) && !OperatingSystem.IsWindows())
-                file = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".mylogin.cnf");
-
-            var loaded = string.IsNullOrEmpty(file) ? loginPaths.Load() : loginPaths.Load(file);
-            if (!loaded)
-                throw new InvalidOperationException("Could not find the MySQL login file (.mylogin.cnf).");
-            if (!loginPaths.Entries.TryGetValue(args.Connection, out login))
-                throw new ArgumentException($"MySQL login path '{args.Connection}' was not found.");
-        }
+        var login = args.Connection != null ? LoadLoginPath(args.Connection, loginPaths) : null;
 
         var user = args.User ?? login?.User;
         if (string.IsNullOrWhiteSpace(user))
@@ -39,5 +27,23 @@ internal static class MySqlConnectionOptions
             Database = args.Database,
             CharacterSet = "utf8mb4"
         }.ConnectionString;
+    }
+
+    /// Reads a login path from .mylogin.cnf. MYSQL_TEST_LOGIN_FILE overrides the location, as it does for the MySQL clients.
+    public static MySqlCnfReader.Parameters LoadLoginPath(string name, MySqlCnfReader loginPaths)
+    {
+        var file = Environment.GetEnvironmentVariable("MYSQL_TEST_LOGIN_FILE");
+        if (string.IsNullOrEmpty(file) && !OperatingSystem.IsWindows())
+            file = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".mylogin.cnf");
+
+        if (!loginPaths.Loaded)
+        {
+            var loaded = string.IsNullOrEmpty(file) ? loginPaths.Load() : loginPaths.Load(file);
+            if (!loaded)
+                throw new InvalidOperationException("Could not find the MySQL login file (.mylogin.cnf).");
+        }
+        if (!loginPaths.Entries.TryGetValue(name, out var login))
+            throw new ArgumentException($"MySQL login path '{name}' was not found.");
+        return login;
     }
 }

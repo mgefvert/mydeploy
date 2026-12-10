@@ -10,7 +10,7 @@ public class SchemaGenerateTests
 {
     private const string LoginPath = "root.local";
     private static readonly string Mysql = Environment.GetEnvironmentVariable("MYSQL_CLIENT") ?? "mysql";
-    private static readonly string? Container = Environment.GetEnvironmentVariable("MYDEPLOY_TEST_CONTAINER");
+    internal static readonly string? Container = Environment.GetEnvironmentVariable("MYDEPLOY_TEST_CONTAINER");
     private static readonly string FixtureCollation = Container != null && Mysql == "mariadb"
         ? "utf8mb4_unicode_ci" : "utf8mb4_0900_ai_ci";
     private static readonly string[] ConnectionOptions = Container == null ? ["--login-path", LoginPath] :
@@ -877,7 +877,7 @@ public class SchemaGenerateTests
         return RunAsync("dotnet", arguments);
     }
 
-    private static Task<string> RunSqlAsync(string sql, string? database = null)
+    internal static Task<string> RunSqlAsync(string sql, string? database = null)
     {
         List<string> arguments =
         [
@@ -917,7 +917,7 @@ public class SchemaGenerateTests
         return output;
     }
 
-    private static async Task<(int Code, string Output, string Error)> ReadProcessAsync(
+    internal static async Task<(int Code, string Output, string Error)> ReadProcessAsync(
         string executable, IEnumerable<string> arguments, string? input = null)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
