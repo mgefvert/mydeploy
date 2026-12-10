@@ -97,6 +97,8 @@ internal sealed class MySqlClientTools
             text.Append("host=").Append(OptionValue(login.Host)).Append('\n');
         if (login.User != null)
             text.Append("user=").Append(OptionValue(login.User)).Append('\n');
+        if (login.Port != null)
+            text.Append("port=").Append(login.Port.Value).Append('\n');
         if (login.Password != null)
             text.Append("password=").Append(OptionValue(login.Password)).Append('\n');
 

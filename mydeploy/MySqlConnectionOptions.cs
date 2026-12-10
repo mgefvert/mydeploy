@@ -21,7 +21,7 @@ internal static class MySqlConnectionOptions
         return new MySqlConnectionStringBuilder
         {
             Server = args.Server ?? login?.Host ?? "localhost",
-            Port = (uint)(args.Port ?? 3306),
+            Port = (uint)(args.Port ?? login?.Port ?? 3306),
             UserID = user,
             Password = args.Password ?? login?.Password ?? "",
             Database = args.Database,

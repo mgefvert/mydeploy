@@ -178,8 +178,8 @@ internal sealed class ShadowService(ShadowConfig config, MySqlCnfReader loginPat
             var direct = await ServerIdentity.ReadAsync(connection, ct);
             if (direct.Id != identity.Id)
                 throw new ShadowException($"Login path '{Local.LoginPath}' reaches {identity.Describe()} through mysql but " +
-                                          $"{direct.Describe()} through mydeploy. mydeploy reads only host, user and password " +
-                                          "from a login path; remove other settings such as port or socket from it.");
+                                          $"{direct.Describe()} through mydeploy. mydeploy reads host, port, user and password " +
+                                          "from a login path; remove other settings such as socket from it.");
         }
 
         var shadow = await DeployScript.LoadAsync(config.ShadowScript, ShadowConfig.ShadowScriptName, ct);

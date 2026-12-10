@@ -135,11 +135,11 @@ Both commands take an existing database and a local project directory.
 | `--database`, `-d` | Source database for generate or target database for deploy. |
 | `--login-path`, `-c` | Named entry in `.mylogin.cnf`. The default location is `%APPDATA%\MySQL\.mylogin.cnf` on Windows and `~/.mylogin.cnf` on Linux. |
 | `--server`, `-s` | Server hostname or IP address. Defaults to the login path's host or `localhost`. |
-| `--port` | TCP port. Defaults to `3306`. |
+| `--port` | TCP port. Defaults to the login path's port or `3306`. |
 | `--user`, `-u` | MySQL user. Required when a login path does not supply one. |
 | `--password` | MySQL password. Prefer a login path so passwords stay out of shell history and command arguments. |
 
-Explicit server, user, and password settings override the corresponding login-path values. For command
+Explicit server, port, user, and password settings override the corresponding login-path values. For command
 help, run `dotnet mydeploy.dll help schema generate` or `dotnet mydeploy.dll help schema deploy`.
 
 ## Shadow databases: a local copy of production
@@ -211,8 +211,9 @@ The shadow commands exist to make it very hard to drop a production database by 
 - The local login path's host must be `localhost` or a loopback address unless
   `localConnection.allowNonLoopback` is `true`.
 - `transform` checks that mydeploy's own connection reaches the same server as the `mysql` client.
-  mydeploy reads only host, user, and password from a login path. A login path that also sets a port
-  or socket is refused rather than deployed to the wrong server.
+  mydeploy reads host, port, user, and password from a login path. If a login path also sets something
+  mydeploy does not read, such as a socket, and the two connections reach different servers, transform
+  refuses rather than deploying to the wrong one.
 - `reload` and `refresh` show the server and database and ask before dropping it. `refresh` asks before
   the dump starts. Use `--yes` (`-y`) in scripts. Without a terminal and without `--yes`, they stop.
 
