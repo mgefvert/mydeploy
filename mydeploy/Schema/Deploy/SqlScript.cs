@@ -30,7 +30,9 @@ internal sealed record SqlSettings(string? Mode = null, string? Collation = null
         mode == "ANSI_QUOTES" && value.Equals("ANSI", StringComparison.OrdinalIgnoreCase)) == true;
 }
 
-internal sealed class SqlScript(string text, string source, SqlSettings? initialSettings = null)
+/// Splits SQL text into statements. Schema files only allow session settings that affect parsing. A pass-through
+/// script (predeploy.sql, postdeploy.sql, shadow.sql) yields every statement, including SET, for the server to run.
+internal sealed class SqlScript(string text, string source, SqlSettings? initialSettings = null, bool passThrough = false)
 {
     private readonly Dictionary<string, string?> _savedSettings = new(StringComparer.OrdinalIgnoreCase);
     private SqlSettings _settings = initialSettings ?? new();
@@ -87,8 +89,14 @@ internal sealed class SqlScript(string text, string source, SqlSettings? initial
         tokens.Clear();
         if (statement.Tokens[0].Is("SET"))
         {
-            ReadSettings(statement);
-            return null;
+            if (!passThrough)
+            {
+                ReadSettings(statement);
+                return null;
+            }
+            // Track SQL mode changes the lexer understands. The server evaluates every other assignment.
+            try { ReadSettings(statement); }
+            catch (FormatException) { }
         }
         _triggerOrder = null;
         return statement;
@@ -106,6 +114,8 @@ internal sealed class SqlScript(string text, string source, SqlSettings? initial
             var end = text.IndexOf("*/", _offset + 2, StringComparison.Ordinal);
             if (end < 0)
                 throw Error(_line, "Unterminated block comment.");
+            if (At("/*!") && passThrough)
+                return false;
             if (At("/*!"))
             {
                 var directive = text[(_offset + 3)..end].Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);

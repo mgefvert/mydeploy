@@ -36,6 +36,7 @@ internal sealed class SchemaProject(string directoryPath, bool groupObjects)
         var otherFiles = existing.SelectMany(group => group)
             .Where(path => PathComparer.Equals(Path.GetExtension(path), ".sql") && !output.ContainsKey(path))
             .Where(path => !Directory.Exists(Path.Combine(DirectoryPath, path)))
+            .Where(path => !Deploy.DeployScript.IsReserved(DirectoryPath, Path.Combine(DirectoryPath, path)))
             .Order(PathComparer)
             .ToArray();
 

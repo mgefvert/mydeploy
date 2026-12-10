@@ -47,7 +47,9 @@ internal sealed class DesiredSchema(string database, bool foldTables)
         var schema = new DesiredSchema(database, foldTables);
         var options = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint };
         var paths = Directory.EnumerateFiles(root, "*", options)
-            .Where(path => Path.GetExtension(path).Equals(".sql", StringComparison.OrdinalIgnoreCase)).Order(StringComparer.Ordinal);
+            .Where(path => Path.GetExtension(path).Equals(".sql", StringComparison.OrdinalIgnoreCase))
+            .Where(path => !DeployScript.IsReserved(root, path))
+            .Order(StringComparer.Ordinal);
         foreach (var path in paths)
         {
             ct.ThrowIfCancellationRequested();

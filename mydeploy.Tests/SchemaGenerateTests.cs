@@ -763,6 +763,65 @@ public class SchemaGenerateTests
     }
 
     [TestMethod]
+    public async Task DeployScriptsRunAroundSchemaChangesOnly()
+    {
+        var schema = $"mydeploy_test_{Guid.NewGuid():N}_scripts";
+        var project = Directory.CreateTempSubdirectory("mydeploy-scripts-");
+        await RunSqlAsync($"CREATE DATABASE {schema};");
+        try
+        {
+            await RunSqlAsync("""
+                CREATE TABLE people (id INT PRIMARY KEY, fullname VARCHAR(50));
+                INSERT INTO people VALUES (1, 'Ada Lovelace');
+                """, schema);
+            await File.WriteAllTextAsync(Path.Combine(project.FullName, "schema.sql"),
+                "CREATE TABLE people (id INT PRIMARY KEY, name VARCHAR(50), first VARCHAR(20));");
+            await File.WriteAllTextAsync(Path.Combine(project.FullName, "predeploy.sql"),
+                "ALTER TABLE people RENAME COLUMN fullname TO name;");
+            await File.WriteAllTextAsync(Path.Combine(project.FullName, "postdeploy.sql"), """
+                SET @separator = ' ';
+                UPDATE people SET first = SUBSTRING_INDEX(name, @separator, 1);
+                """);
+
+            // The preview plans against the current schema. The rename in predeploy.sql is not simulated.
+            var preview = await PlanAsync(schema, project.FullName, "-q");
+            Assert.AreEqual(2, preview.Code, preview.Output + preview.Error);
+            StringAssert.Contains(preview.Error, "predeploy.sql would run first (1 statement)");
+            StringAssert.Contains(preview.Error, "postdeploy.sql would run last (2 statements)");
+            Assert.AreEqual("1\tAda Lovelace", await RunSqlAsync("SELECT * FROM people;", schema));
+
+            var applied = await DeployAsync(schema, project.FullName);
+            Assert.AreEqual(0, applied.Code, applied.Output + applied.Error);
+            StringAssert.Contains(applied.Error, "Running predeploy.sql (1 statement).");
+            StringAssert.Contains(applied.Error, "Applied 1 migration statements. Verified the target schema.");
+            StringAssert.Contains(applied.Error, "Running postdeploy.sql (2 statements).");
+            StringAssert.Contains(applied.Output, "RENAME COLUMN fullname TO name;");
+            StringAssert.Contains(applied.Output, "ADD COLUMN `first`");
+            Assert.AreEqual("1\tAda Lovelace\tAda", await RunSqlAsync("SELECT * FROM people;", schema));
+
+            var unchanged = await DeployAsync(schema, project.FullName);
+            Assert.AreEqual(0, unchanged.Code, unchanged.Output + unchanged.Error);
+            StringAssert.Contains(unchanged.Error, "No schema changes. Skipping predeploy.sql and postdeploy.sql.");
+            Assert.AreEqual("", unchanged.Output);
+
+            // Forced scripts run again. This predeploy.sql is not written to be repeated.
+            var forced = await DeployAsync(schema, project.FullName, "--force-scripts");
+            Assert.AreEqual(1, forced.Code, forced.Output + forced.Error);
+            StringAssert.Contains(forced.Error, "predeploy.sql:1:");
+            StringAssert.Contains(forced.Error, "predeploy.sql failed. No migration SQL was executed.");
+
+            var export = await ExportAsync(schema, project.FullName, groupObjects: false);
+            Assert.IsFalse(export.Contains("predeploy.sql", StringComparison.Ordinal), export);
+            Assert.IsFalse(export.Contains("postdeploy.sql", StringComparison.Ordinal), export);
+        }
+        finally
+        {
+            try { await RunSqlAsync($"DROP DATABASE {schema};"); }
+            finally { project.Delete(recursive: true); }
+        }
+    }
+
+    [TestMethod]
     public async Task PreviewStillWorksWhenAnotherSessionHoldsTheDeploymentLock()
     {
         var schema = $"mydeploy_test_{Guid.NewGuid():N}_lock";

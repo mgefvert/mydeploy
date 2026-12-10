@@ -8,8 +8,7 @@ internal sealed class DeploymentTableNotEmptyException(string table)
 internal sealed class DeploymentExecutor(MySqlConnection connection, string defaultMode, string defaultCollation, bool quiet)
 {
     // Match the input lexer's default quoting rules. Explicit modes in declarations still take precedence.
-    private readonly string _defaultMode = string.Join(',', SplitModes(defaultMode)
-        .Where(mode => mode is not ("ANSI" or "ANSI_QUOTES" or "NO_BACKSLASH_ESCAPES")));
+    private readonly string _defaultMode = ParserMode(defaultMode);
     private readonly string _defaultCollation = defaultCollation;
     private string? _currentMode;
     private string _currentCollation = defaultCollation;
@@ -138,6 +137,10 @@ internal sealed class DeploymentExecutor(MySqlConnection connection, string defa
         await using var command = new MySqlCommand(sql, connection) { CommandTimeout = 0 };
         await command.ExecuteNonQueryAsync(ct);
     }
+
+    /// Removes the session modes that change how the SQL lexer reads quotes and backslashes.
+    public static string ParserMode(string mode) => string.Join(',', SplitModes(mode)
+        .Where(value => value is not ("ANSI" or "ANSI_QUOTES" or "NO_BACKSLASH_ESCAPES")));
 
     private static string[] SplitModes(string mode) =>
         mode.ToUpperInvariant().Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
