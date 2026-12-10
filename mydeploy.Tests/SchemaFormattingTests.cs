@@ -5,6 +5,8 @@ namespace mydeploy.Tests;
 [TestClass]
 public class SchemaFormattingTests
 {
+    private static readonly string Lf = new((char)10, 1);
+
     [TestMethod]
     public void TableFormattingOmitsOnlyTheLiveCounter()
     {
@@ -17,7 +19,52 @@ public class SchemaFormattingTests
 
         var sql = SchemaSql.FormatTable(definition);
 
-        Assert.AreEqual(definition.Replace(" AUTO_INCREMENT=700", "") + ";\n", sql);
+        const string expected = """
+            CREATE TABLE `accounts` (
+                `id`   int          NOT NULL AUTO_INCREMENT,
+                `name` varchar(100) COMMENT 'column (AUTO_INCREMENT=999)'
+            ) ENGINE=InnoDB COMMENT='keep AUTO_INCREMENT=987';
+
+            """;
+        Assert.AreEqual(expected.ReplaceLineEndings(Lf), sql);
+    }
+
+    [TestMethod]
+    public void TableFormattingAlignsColumnsAndIndentsEverythingElse()
+    {
+        const string definition = """
+            CREATE TABLE `people` (
+              `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+              `firstName` varchar(255) NOT NULL,
+              `ssn` varchar(20) DEFAULT NULL,
+              `kind` enum('a,b','c)') NOT NULL DEFAULT 'a,b',
+              `size` enum('s','m') NOT NULL,
+              `flag` bit(1) NOT NULL,
+              `plain` int,
+              PRIMARY KEY (`id`),
+              UNIQUE KEY `ixSSN` (`ssn`),
+              CONSTRAINT `fk` FOREIGN KEY (`id`) REFERENCES `other` (`id`)
+            ) ENGINE=InnoDB
+            """;
+
+        var sql = SchemaSql.FormatTable(definition);
+
+        const string expected = """
+            CREATE TABLE `people` (
+                `id`        bigint unsigned NOT NULL AUTO_INCREMENT,
+                `firstName` varchar(255)    NOT NULL,
+                `ssn`       varchar(20)     DEFAULT NULL,
+                `kind`      enum('a,b','c)') NOT NULL DEFAULT 'a,b',
+                `size`      enum('s','m')   NOT NULL,
+                `flag`      bit(1)          NOT NULL,
+                `plain`     int,
+                PRIMARY KEY (`id`),
+                UNIQUE KEY `ixSSN` (`ssn`),
+                CONSTRAINT `fk` FOREIGN KEY (`id`) REFERENCES `other` (`id`)
+            ) ENGINE=InnoDB;
+
+            """;
+        Assert.AreEqual(expected.ReplaceLineEndings(Lf), sql);
     }
 
     [TestMethod]
